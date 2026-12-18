@@ -204,7 +204,9 @@ static int clog(const char* s) {
 }
 static void clog_val(const char* tag, int value) {
     if (!g_logs) return;
-    char b[112]; unsigned n = put_str(b, 0, tag); n = put_str(b, n, "="); n = put_int(b, n, value); b[n] = 0; clog(b);
+    char b[128]; unsigned n = 0;
+    while (tag[n] && n < sizeof(b) - 14) { b[n] = tag[n]; ++n; }   /* a longer tag is cut: "=", the value's 11 characters and the 0 always fit */
+    b[n++] = '='; n = put_int(b, n, value); b[n] = 0; clog(b);
 }
 
 /* ---------------- host shim bridge (CPPlugin.so) ---------------- */
@@ -3101,7 +3103,7 @@ static int ki_list_here(char* self) {
     if (!g_ki_list_ok) return 0;
     if (self == g_ki_content) return 1;
     int how = ki_parts_ok(self, g_ki_vptr) ? 1 : g_ki_1123b && g_ki_dev && *g_ki_dev && self - KI_CONTENT_AT == (char*)*g_ki_dev ? 2 : 0;
-    clog_val("cluster list: position and style beside the content (0 not found: no list, 1 by their vtables, 2 by this build's addresses)", how);
+    clog_val("cluster list: position and style (0 not found: no list, 1 by vtables, 2 by addresses)", how);
     if (how) g_ki_content = self; else g_ki_list_ok = 0;
     return how != 0;
 }
@@ -3288,9 +3290,8 @@ static void ki_install(void* self) {
         g_ki_orig = (KiSend)vt[18]; g_ki_slot = vt + 18; g_ki_shown = 0; g_ki_logged = 0;
         *g_ki_slot = (unsigned long)&ki_send;              /* one aligned store */
     }
-    clog_val("cluster track hook (0 not this code, 1 yes, 2 yes but a new track is not sent by itself)", ok ? (g_ki_needs && g_ki_vis ? 1 : 2) : 0);
-    if (ok) clog_val("cluster track: the queue as a list (0 not this code, 1 its code is known, 2 that and this build's addresses, 3 the addresses only)",
-                     (code ? 1 : 0) + (g_ki_1123b ? 2 : 0));
+    clog_val("cluster track hook (0 other code, 1 yes, 2 yes without the update flags)", ok ? (g_ki_needs && g_ki_vis ? 1 : 2) : 0);
+    if (ok) clog_val("cluster track: the queue as a list (0 no, 1 code known, 2 addresses known, 3 both)", (code ? 1 : 0) + (g_ki_1123b ? 2 : 0));
 }
 static void ki_restore() {
     if (g_ki_slot && *g_ki_slot == (unsigned long)&ki_send) *g_ki_slot = (unsigned long)g_ki_orig;
