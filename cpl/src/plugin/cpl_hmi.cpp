@@ -3066,9 +3066,10 @@ static void roller_restore() {
  * and only during HmiMain's own call; HmiMain's list, its rows, focus and closing stay as they are. A new title while
  * that list is up: HmiMain is told to send the list again (its own "needs update" flags, which also give it a new
  * list number). In every HmiMain that has the code this was read from (ki_code_ok: found from the vtable, compared by
- * fingerprint); the queue as a list only where the list's position and style are known too (g_ki_list_ok). */
+ * fingerprint); the queue as a list where the code that sends the list's position and style is the code that was read
+ * too, and those two are found beside the content in the car's memory (ki_list_here). */
 typedef int (*KiSend)(void*, unsigned, unsigned, unsigned);
-enum { KI_LIST_UP_MS = 10000, KI_CONTENT_AT = 1016 };
+enum { KI_LIST_UP_MS = 10000, KI_CONTENT_AT = 1016 };     /* KI_CONTENT_AT: the content in the device, B1107-501-1123B */
 static unsigned long* g_ki_slot = 0;
 static KiSend g_ki_orig = 0;                       /* kept after restore */
 static int* g_ki_needs = 0; static int* g_ki_vis = 0; static void** g_ki_dev = 0;
@@ -3077,7 +3078,10 @@ static unsigned long g_ki_ms = 0;
 static int g_ki_logged = 0;
 static KiList g_ki_list;                           /* mfl_wheel=list */
 static int g_ki_listed = 0;                        /* what is on the cluster is the queue */
-static int g_ki_list_ok = 0;                       /* the queue can be shown: position and style are where they were read */
+static int g_ki_list_ok = 0;                       /* the queue can be shown, as far as is known */
+static unsigned long g_ki_vptr[3];                 /* what a content, position and info object begins with */
+static int g_ki_1123b = 0;                         /* the build all of this was read in: where the three are is known */
+static char* g_ki_content = 0;                     /* the content object beside which position and info were found */
 static int ki_source_ok() { return g_cp_busy && g_cp_busy() && media_held() && g_ent_seen && !g_ent_gone_ms && g_v.st == V_IDLE; }
 static unsigned ki_put(char* t, unsigned n, const KiChar* c, int len) {
     t[n++] = '"';
@@ -3089,10 +3093,20 @@ static unsigned ki_put(char* t, unsigned n, const KiChar* c, int len) {
  * anew by then. */
 static int g_ki_first = -1; static unsigned g_ki_rows_fnv = 0;
 static struct { int on; unsigned short was[3], ours[3]; int style; } g_ki_kept;
-static unsigned short* ki_position() { return (unsigned short*)((char*)*g_ki_dev + KI_POSITION_AT + 58); }
-static int* ki_style() { return (int*)((char*)*g_ki_dev + KI_INFO_AT + 80); }
+static unsigned short* ki_position() { return (unsigned short*)(g_ki_content + KI_TO_POSITION + 58); }
+static int* ki_style() { return (int*)(g_ki_content + KI_TO_INFO + 80); }
+/* The AUX list is being sent from self: are its position and info where they were read? Asked once; a car where they are
+ * not has no list from then on (the wheel skips). */
+static int ki_list_here(char* self) {
+    if (!g_ki_list_ok) return 0;
+    if (self == g_ki_content) return 1;
+    int how = ki_parts_ok(self, g_ki_vptr) ? 1 : g_ki_1123b && g_ki_dev && *g_ki_dev && self - KI_CONTENT_AT == (char*)*g_ki_dev ? 2 : 0;
+    clog_val("cluster list: position and style beside the content (0 not found: no list, 1 by their vtables, 2 by this build's addresses)", how);
+    if (how) g_ki_content = self; else g_ki_list_ok = 0;
+    return how != 0;
+}
 static void ki_put_back() {
-    if (!g_ki_kept.on || !g_ki_dev || !*g_ki_dev) return;
+    if (!g_ki_kept.on || !g_ki_content) { g_ki_kept.on = 0; return; }
     unsigned short* p = ki_position();
     if (p[0] == g_ki_kept.ours[0] && p[1] == g_ki_kept.ours[1] && p[2] == g_ki_kept.ours[2]) {
         for (int i = 0; i < 3; ++i) p[i] = g_ki_kept.was[i];
@@ -3163,8 +3177,9 @@ static int ki_send(void* self, unsigned pos, unsigned dev, unsigned x) {
             t[n] = 0; clog(t);
         }
     }
-    if (g_logs && g_ki_logged < 120 && g_ki_list_ok && g_ki_dev && *g_ki_dev && (char*)self - KI_CONTENT_AT == (char*)*g_ki_dev) {
-        const char* info = (const char*)*g_ki_dev + 920;   /* KIListInfo: the list's format and its two texts */
+    int here = aux >= 0 && ki_list_here((char*)self);
+    if (g_logs && g_ki_logged < 120 && here) {
+        const char* info = g_ki_content + KI_TO_INFO;      /* KIListInfo: the list's format and its two texts */
         ++g_ki_logged;
         char t[220]; unsigned n = put_str(t, 0, "cluster list format="); n = put_int(t, n, *(const int*)(info + 60));
         n = put_str(t, n, " colour="); n = put_int(t, n, *(const int*)(info + 64));
@@ -3180,8 +3195,7 @@ static int ki_send(void* self, unsigned pos, unsigned dev, unsigned x) {
     if (aux >= 0 && number) ki_lines(text, title, artist, album, (int)rows - aux);
     struct cpl_queue q;
     g_ki_listed = 0;
-    if (aux >= 0 && number && g_ki_list_ok && g_ki_dev && *g_ki_dev && (char*)self - KI_CONTENT_AT == (char*)*g_ki_dev &&
-        ki_list_on(&g_ki_list, (unsigned long)mono_ms()) && cicplay_queue(&q)) {
+    if (here && number && ki_list_on(&g_ki_list, (unsigned long)mono_ms()) && cicplay_queue(&q)) {
         g_ki_listed = 1; g_ki_shown = number; g_ki_ms = (unsigned long)mono_ms();
         if (g_ki_list.at >= q.count) g_ki_list.at = q.count - 1;
         return ki_send_list(self, pos, dev, x, &q);
@@ -3260,19 +3274,28 @@ static void ki_install(void* self) {
     g_ki_dev = (void**)dlsym(self, "_ZN13CPeerICWindow16m_pKombiMiscFktsE");
     /* HmiMain's code is between these (as tui_code_ptr); the vtable's entry is only followed if it points there. */
     int ok = vt && !(vt[18] & 3UL) && ki_code_ok((const unsigned char*)vt[18], (const unsigned char*)0x08000000UL, (const unsigned char*)0x0a000000UL);
-    g_ki_list_ok = ok && g_ki_dev && g_iba_profile && str_eq(g_iba_profile->name, "B1107-501-1123B (F10 1107)") &&
-                   ki_fnv((const unsigned char*)kKiUpdate1123B.at, kKiUpdate1123B.bytes) == kKiUpdate1123B.fnv;
+    const unsigned char* lo = (const unsigned char*)0x08000000UL; const unsigned char* hi = (const unsigned char*)0x0a000000UL;
+    unsigned long* part[2] = {(unsigned long*)dlsym(self, "_ZTVN17CStbKombiMiscFkts15CKIListPositionE"),
+                              (unsigned long*)dlsym(self, "_ZTVN17CStbKombiMiscFkts11CKIListInfoE")};
+    int code = ok && part[0] && part[1] && !(part[0][KI_PART_SEND] & 3UL) && !(part[1][KI_PART_SEND] & 3UL) &&
+               ki_list_code_ok((const unsigned char*)part[0][KI_PART_SEND], (const unsigned char*)part[1][KI_PART_SEND], lo, hi);
+    g_ki_vptr[0] = code ? (unsigned long)(vt + 2) : 0;     /* an object points behind the vtable's two leading words */
+    g_ki_vptr[1] = code ? (unsigned long)(part[0] + 2) : 0; g_ki_vptr[2] = code ? (unsigned long)(part[1] + 2) : 0;
+    g_ki_1123b = ok && g_ki_dev && g_iba_profile && str_eq(g_iba_profile->name, "B1107-501-1123B (F10 1107)") &&
+                 ki_fnv((const unsigned char*)kKiUpdate1123B.at, kKiUpdate1123B.bytes) == kKiUpdate1123B.fnv;
+    g_ki_list_ok = code || g_ki_1123b; g_ki_content = 0;
     if (ok) {
         g_ki_orig = (KiSend)vt[18]; g_ki_slot = vt + 18; g_ki_shown = 0; g_ki_logged = 0;
         *g_ki_slot = (unsigned long)&ki_send;              /* one aligned store */
     }
     clog_val("cluster track hook (0 not this code, 1 yes, 2 yes but a new track is not sent by itself)", ok ? (g_ki_needs && g_ki_vis ? 1 : 2) : 0);
-    if (ok) clog_val("cluster track: the queue as a list", g_ki_list_ok);
+    if (ok) clog_val("cluster track: the queue as a list (0 not this code, 1 its code is known, 2 that and this build's addresses, 3 the addresses only)",
+                     (code ? 1 : 0) + (g_ki_1123b ? 2 : 0));
 }
 static void ki_restore() {
     if (g_ki_slot && *g_ki_slot == (unsigned long)&ki_send) *g_ki_slot = (unsigned long)g_ki_orig;
     ki_put_back();
-    g_ki_slot = 0; g_ki_shown = 0; g_ki_list.on = 0; g_ki_listed = 0; g_ki_first = -1; g_ki_list_ok = 0;
+    g_ki_slot = 0; g_ki_shown = 0; g_ki_list.on = 0; g_ki_listed = 0; g_ki_first = -1; g_ki_list_ok = 0; g_ki_content = 0;
 }
 
 /* ---- steering-wheel single-button hooks (CPTTButton1 + CTelephoneButton) ----
