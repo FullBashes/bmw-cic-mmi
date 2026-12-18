@@ -2986,6 +2986,7 @@ static int roller_source_ok() {
            !g_key_held;
 }
 static int ki_hooked();               /* below: the cluster's list */
+static int ki_list_ok();
 static int ki_turn(int down, unsigned long now);
 static int ki_pick(unsigned long now);
 static int roller_push_ok();          /* below, beside the other steering-wheel buttons */
@@ -3004,7 +3005,7 @@ static int roller_hook(int push, void* self, void* msg) {
     if (g_rol_q[push].valid && !loud) ok = ours && ok;              /* sent only what BMW did not get, and only while still open */
     unsigned long now = (unsigned long)mono_ms();
     struct cpl_queue queue;
-    int down = 0, list = !push && ok && loud && btn_cfg()->action[CPL_BTN_MFL_WHEEL] == CPL_ACT_LIST && cicplay_queue(&queue);
+    int down = 0, list = !push && ok && loud && ki_list_ok() && btn_cfg()->action[CPL_BTN_MFL_WHEEL] == CPL_ACT_LIST && cicplay_queue(&queue);
     if (list) down = roller_list(&g_rol, self, (unsigned)raw, now);
     int act = list ? ROLLER_NONE : push ? roller_push(&g_rol, self, raw, now) : roller_turn(&g_rol, self, (unsigned)raw, now);
     if (!push && btn_cfg()->mfl_wheel_inverted) {          /* skips only: in a list down is down */
@@ -3064,7 +3065,8 @@ static void roller_restore() {
  * HmiMain's "AUX active" one, its first rows are sent with our title and artist. Only the rows' text pointers change,
  * and only during HmiMain's own call; HmiMain's list, its rows, focus and closing stay as they are. A new title while
  * that list is up: HmiMain is told to send the list again (its own "needs update" flags, which also give it a new
- * list number). Only in the build whose code was read, checked by fingerprint. */
+ * list number). In every HmiMain that has the code this was read from (ki_code_ok: found from the vtable, compared by
+ * fingerprint); the queue as a list only where the list's position and style are known too (g_ki_list_ok). */
 typedef int (*KiSend)(void*, unsigned, unsigned, unsigned);
 enum { KI_LIST_UP_MS = 10000, KI_CONTENT_AT = 1016 };
 static unsigned long* g_ki_slot = 0;
@@ -3075,6 +3077,7 @@ static unsigned long g_ki_ms = 0;
 static int g_ki_logged = 0;
 static KiList g_ki_list;                           /* mfl_wheel=list */
 static int g_ki_listed = 0;                        /* what is on the cluster is the queue */
+static int g_ki_list_ok = 0;                       /* the queue can be shown: position and style are where they were read */
 static int ki_source_ok() { return g_cp_busy && g_cp_busy() && media_held() && g_ent_seen && !g_ent_gone_ms && g_v.st == V_IDLE; }
 static unsigned ki_put(char* t, unsigned n, const KiChar* c, int len) {
     t[n++] = '"';
@@ -3160,7 +3163,7 @@ static int ki_send(void* self, unsigned pos, unsigned dev, unsigned x) {
             t[n] = 0; clog(t);
         }
     }
-    if (g_logs && g_ki_logged < 120 && g_ki_dev && *g_ki_dev && (char*)self - KI_CONTENT_AT == (char*)*g_ki_dev) {
+    if (g_logs && g_ki_logged < 120 && g_ki_list_ok && g_ki_dev && *g_ki_dev && (char*)self - KI_CONTENT_AT == (char*)*g_ki_dev) {
         const char* info = (const char*)*g_ki_dev + 920;   /* KIListInfo: the list's format and its two texts */
         ++g_ki_logged;
         char t[220]; unsigned n = put_str(t, 0, "cluster list format="); n = put_int(t, n, *(const int*)(info + 60));
@@ -3177,7 +3180,7 @@ static int ki_send(void* self, unsigned pos, unsigned dev, unsigned x) {
     if (aux >= 0 && number) ki_lines(text, title, artist, album, (int)rows - aux);
     struct cpl_queue q;
     g_ki_listed = 0;
-    if (aux >= 0 && number && g_ki_dev && *g_ki_dev && (char*)self - KI_CONTENT_AT == (char*)*g_ki_dev &&
+    if (aux >= 0 && number && g_ki_list_ok && g_ki_dev && *g_ki_dev && (char*)self - KI_CONTENT_AT == (char*)*g_ki_dev &&
         ki_list_on(&g_ki_list, (unsigned long)mono_ms()) && cicplay_queue(&q)) {
         g_ki_listed = 1; g_ki_shown = number; g_ki_ms = (unsigned long)mono_ms();
         if (g_ki_list.at >= q.count) g_ki_list.at = q.count - 1;
@@ -3210,6 +3213,7 @@ static int ki_send(void* self, unsigned pos, unsigned dev, unsigned x) {
     return rc;
 }
 static int ki_hooked() { return g_ki_slot != 0; }
+static int ki_list_ok() { return g_ki_slot != 0 && g_ki_list_ok; }
 /* HmiMain sends the list again, if it is up. */
 static void ki_again(unsigned long now) {
     if (g_ki_slot && g_ki_shown && g_ki_needs && g_ki_vis && now - g_ki_ms < (unsigned long)KI_LIST_UP_MS) { *g_ki_vis = 1; *g_ki_needs = 1; }
@@ -3250,24 +3254,25 @@ static void ki_tick(long now) {
 }
 static void ki_install(void* self) {
     if (g_ki_slot || !self) return;
-    if (!g_iba_profile || !str_eq(g_iba_profile->name, "B1107-501-1123B (F10 1107)")) { clog("cluster track: not read in this HmiMain, no hook"); return; }
     unsigned long* vt = (unsigned long*)dlsym(self, "_ZTVN17CStbKombiMiscFkts14CKIListContentE");
     g_ki_needs = (int*)dlsym(self, "_ZN13CPeerICWindow14m_bNeedsUpdateE");
     g_ki_vis = (int*)dlsym(self, "_ZN13CPeerICWindow23m_bAnyVisibilityChangedE");
     g_ki_dev = (void**)dlsym(self, "_ZN13CPeerICWindow16m_pKombiMiscFktsE");
-    int ok = vt && vt[18] == kKiCode1123B[0].at;
-    for (unsigned i = 0; ok && i < IBA_N(kKiCode1123B); ++i)
-        ok = ki_fnv((const unsigned char*)kKiCode1123B[i].at, kKiCode1123B[i].bytes) == kKiCode1123B[i].fnv;
+    /* HmiMain's code is between these (as tui_code_ptr); the vtable's entry is only followed if it points there. */
+    int ok = vt && !(vt[18] & 3UL) && ki_code_ok((const unsigned char*)vt[18], (const unsigned char*)0x08000000UL, (const unsigned char*)0x0a000000UL);
+    g_ki_list_ok = ok && g_ki_dev && g_iba_profile && str_eq(g_iba_profile->name, "B1107-501-1123B (F10 1107)") &&
+                   ki_fnv((const unsigned char*)kKiUpdate1123B.at, kKiUpdate1123B.bytes) == kKiUpdate1123B.fnv;
     if (ok) {
         g_ki_orig = (KiSend)vt[18]; g_ki_slot = vt + 18; g_ki_shown = 0; g_ki_logged = 0;
         *g_ki_slot = (unsigned long)&ki_send;              /* one aligned store */
     }
-    clog_val("cluster track hook", ok ? (g_ki_needs && g_ki_vis ? 1 : 2) : 0);
+    clog_val("cluster track hook (0 not this code, 1 yes, 2 yes but a new track is not sent by itself)", ok ? (g_ki_needs && g_ki_vis ? 1 : 2) : 0);
+    if (ok) clog_val("cluster track: the queue as a list", g_ki_list_ok);
 }
 static void ki_restore() {
     if (g_ki_slot && *g_ki_slot == (unsigned long)&ki_send) *g_ki_slot = (unsigned long)g_ki_orig;
     ki_put_back();
-    g_ki_slot = 0; g_ki_shown = 0; g_ki_list.on = 0; g_ki_listed = 0; g_ki_first = -1;
+    g_ki_slot = 0; g_ki_shown = 0; g_ki_list.on = 0; g_ki_listed = 0; g_ki_first = -1; g_ki_list_ok = 0;
 }
 
 /* ---- steering-wheel single-button hooks (CPTTButton1 + CTelephoneButton) ----

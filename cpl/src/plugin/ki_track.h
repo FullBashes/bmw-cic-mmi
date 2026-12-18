@@ -1,7 +1,7 @@
 /* CarPlay's track in the instrument cluster's entertainment list: what does not need HmiMain.
  *
  * HmiMain (CPeerICWindow::updateKombiMiscFkts) sends the cluster's list as three properties of CDevKombiMiscFkts:
- * KIListContent, KIListPosition, KIListInfo. Read in B1107-501-1123B:
+ * KIListContent, KIListPosition, KIListInfo. Read in B1107-501-1123B, used wherever that code is (ki_code_ok):
  *   KIListContent   +60 u8 rows, +64 rows, 24 bytes each; vtable entry 18 encodes and sends them
  *   a row           +0 u16 tag, +4 content type, +8 / +12 text formats, +16 text (THmiString), +20 symbol
  *   THmiString      one pointer to UTF-16 characters with a 0 at the end; 12 bytes before them: use count, length,
@@ -122,12 +122,29 @@ static unsigned ki_fnv(const unsigned char* p, unsigned n) {
     for (unsigned i = 0; i < n; ++i) h = ((h ^ p[i]) * 16777619u) & 0xffffffffu;
     return h;
 }
-/* The code the above was read from, without its literals. */
+/* The code the above was read from. It is position independent, so without its literals it is the same bytes in every
+ * HmiMain that has it, wherever it is, and all of it is found from the vtable (which dlsym gives):
+ *   the send            vtable entry 18
+ *   a row               called from the send at +0x9a (bsrf), the distance in the send's literal at +0x1a4
+ *   a row, second half  0x16c after the row's start, behind its literals and the jump table by content type
+ * These hold everything the track's lines need: rows at +60 / +64, a row's fields, the text. */
+enum { KI_SEND_BYTES = 0x18a, KI_ROW_CALL = 0x9a, KI_ROW_LITERAL = 0x1a4, KI_ROW_BYTES_1 = 0x11a, KI_ROW_SECOND = 0x16c,
+       KI_ROW_BYTES_2 = 0x1aa };
+static const unsigned kKiFnv[3] = {0xbab35515u, 0x5f51e06du, 0x2dfc4c47u};   /* send, row, row's second half */
+/* send: vtable entry 18. lo..hi: where HmiMain's code may be. 1: it is the code that was read. */
+static int ki_code_ok(const unsigned char* send, const unsigned char* lo, const unsigned char* hi) {
+    if (!send || send < lo || send > hi || (unsigned long)(hi - send) < KI_ROW_LITERAL + 4) return 0;
+    if (ki_fnv(send, KI_SEND_BYTES) != kKiFnv[0]) return 0;
+    const unsigned char* l = send + KI_ROW_LITERAL;                            /* read bytewise: no alignment needed */
+    long far = (long)(int)((unsigned)l[0] | (unsigned)l[1] << 8 | (unsigned)l[2] << 16 | (unsigned)l[3] << 24);
+    long to_lo = (long)(lo - send), to_hi = (long)(hi - send), at = KI_ROW_CALL + 4 + far;
+    if (at < to_lo || at > to_hi - (KI_ROW_SECOND + KI_ROW_BYTES_2)) return 0;
+    const unsigned char* row = send + at;
+    return ki_fnv(row, KI_ROW_BYTES_1) == kKiFnv[1] && ki_fnv(row + KI_ROW_SECOND, KI_ROW_BYTES_2) == kKiFnv[2];
+}
+/* The queue as a list also needs where HmiMain keeps the list's position and style (KI_POSITION_AT, KI_INFO_AT), which
+ * CPeerICWindow::updateKombiMiscFkts fills. That function is not found from a symbol, so so far only where its address is
+ * known: B1107-501-1123B. */
 struct KiCode { unsigned long at; unsigned bytes, fnv; };
-static const KiCode kKiCode1123B[] = {
-    {0x089eeb7cUL, 0x18a, 0xbab35515u},    /* KIListContent: send */
-    {0x089ee320UL, 0x11a, 0x5f51e06du},    /* one row */
-    {0x089ee48cUL, 0x1aa, 0x2dfc4c47u},
-    {0x089ec328UL, 0x230, 0x098b50f2u},    /* updateKombiMiscFkts */
-};
+static const KiCode kKiUpdate1123B = {0x089ec328UL, 0x230, 0x098b50f2u};
 #endif
