@@ -125,6 +125,9 @@ void cicplay_l1_assert(const char*);
 unsigned long cicplay_l1_hmi_shows(void);
 int cicplay_take_request_ui(void);
 int cicplay_call_state(void);
+unsigned cicplay_now_playing(char*, unsigned, char*, unsigned, char*, unsigned);
+int cicplay_queue(struct cpl_queue*);
+int cicplay_queue_title(int, char*, unsigned);
 }
 
 namespace {
@@ -561,6 +564,7 @@ static void visible_event(int vis) {
 #include "ptt_scan.h"
 #include "ptt_stock.h"
 #include "mfl_roller.h"
+#include "ki_track.h"
 #include "tui_key_scan.h"
 #include "cpl_buttons.h"
 #include "hsct_resolve.h"
@@ -594,6 +598,7 @@ static const IbaProfile* iba_profile_select() {
 }
 static int auto_busy_control();
 static void auto_tick(void*);
+static void ki_tick(long);
 static int auto_is_shutdown();
 static void auto_fail_control(const char*);
 static const char* volatile g_iba_msg = "";
@@ -2161,6 +2166,7 @@ static void auto_tick(void* app) {
         voice_tick(app, now);
         prompt_tick(app, now);
         bg_tick(app, b, now);
+        ki_tick(now);
     }
     {   /* player ended: tell the poll thread */
         static int s_prev = AUTO_IDLE;
@@ -2965,7 +2971,9 @@ static int key_hook_panel(void* self, void* msg) { return key_hook(1, self, msg)
  * listeners (key_quiet_*), so the cluster does not react; a long push then does nothing. Otherwise HmiMain's handler
  * runs and the phone gets nothing. stock: that half is not hooked. No addresses per build: the handler is the vtable's
  * entry 8 (dlsym), and it and its getter must be the code mfl_roller.h describes, or there is no hook; if ptt_scan
- * does not find its functions, HmiMain's handler always runs first (and the phone still gets the wheel). */
+ * does not find its functions, HmiMain's handler always runs first (and the phone still gets the wheel).
+ * Where the cluster's list shows our track (ki_install), a turn goes to HmiMain's handler too: it is what opens that list.
+ * mfl_wheel=list: a turn moves the mark in the phone's queue there (ki_list_*), a push plays the marked entry. */
 static const char* const kRollerVtable[2] = {"_ZTVN22CPxyControlElementsMFL12CRotaryStepsE",
                                              "_ZTVN22CPxyControlElementsMFL12CRotaryPressE"};
 static unsigned long* g_rol_slot[2] = {0, 0};
@@ -2977,22 +2985,29 @@ static int roller_source_ok() {
     return g_cp_input && g_cp_busy && g_cp_busy() && media_held() && g_ent_seen && !g_ent_gone_ms && g_v.st == V_IDLE &&
            !g_key_held;
 }
+static int ki_hooked();               /* below: the cluster's list */
+static int ki_turn(int down, unsigned long now);
+static int ki_pick(unsigned long now);
 static int roller_push_ok();          /* below, beside the other steering-wheel buttons */
 static void roller_push_send();
 static int roller_hook(int push, void* self, void* msg) {
     int op = *((const unsigned char*)msg + 8);             /* before the handler: 12 is a status message */
     int ok = push ? roller_push_ok() : roller_source_ok();
     QuietInst* in = op == 12 ? key_quiet_inst(&g_rol_q[push], self) : 0;
-    int ours = key_quiet_take(&g_rol_q[push], in, ok);
+    int loud = !push && ki_hooked();
+    int ours = loud ? 0 : key_quiet_take(&g_rol_q[push], in, ok);
     int rc = ours ? key_quiet_decode(&g_rol_q[push], self, msg) : ((MsgHandler)g_rol_orig[push])(self, msg);
     if (op != 12 || rc != 1) return rc;
     const char* val = (const char*)self + 124;
     int raw = push ? *(const int*)val : (int)*(const unsigned char*)val;
     if (push) key_quiet_note(in, ours, raw == 1);
-    if (g_rol_q[push].valid) ok = ours && ok;              /* sent only what BMW did not get, and only while still open */
+    if (g_rol_q[push].valid && !loud) ok = ours && ok;              /* sent only what BMW did not get, and only while still open */
     unsigned long now = (unsigned long)mono_ms();
-    int act = push ? roller_push(&g_rol, self, raw, now) : roller_turn(&g_rol, self, (unsigned)raw, now);
-    if (!push && btn_cfg()->mfl_wheel_inverted) {
+    struct cpl_queue queue;
+    int down = 0, list = !push && ok && loud && btn_cfg()->action[CPL_BTN_MFL_WHEEL] == CPL_ACT_LIST && cicplay_queue(&queue);
+    if (list) down = roller_list(&g_rol, self, (unsigned)raw, now);
+    int act = list ? ROLLER_NONE : push ? roller_push(&g_rol, self, raw, now) : roller_turn(&g_rol, self, (unsigned)raw, now);
+    if (!push && btn_cfg()->mfl_wheel_inverted) {          /* skips only: in a list down is down */
         if (act == ROLLER_NEXT) act = ROLLER_PREVIOUS;
         else if (act == ROLLER_PREVIOUS) act = ROLLER_NEXT;
     }
@@ -3004,8 +3019,9 @@ static int roller_hook(int push, void* self, void* msg) {
         n = put_str(t, n, ours ? " (CarPlay's)" : ok ? " (BMW's too)" : " (BMW's)"); t[n] = 0; clog(t);
         ++g_rol_logged;
     }
+    if (down) ki_turn(down, now);
     if (!act || !ok) return rc;
-    if (push) { roller_push_send(); return rc; }
+    if (push) { if (!ki_pick(now)) roller_push_send(); return rc; }
     int b = act == ROLLER_NEXT ? AP_BUTTON_NEXT : AP_BUTTON_PREVIOUS;
     if (g_cp_input(CICPLAY_IN_BUTTON, b, 1) == 0) g_cp_input(CICPLAY_IN_BUTTON, b, 0);
     return rc;
@@ -3041,6 +3057,217 @@ static void roller_restore() {
         key_quiet_reset(&g_rol_q[k]);
     }
     g_rol.down = 0;
+}
+
+/* ---- the track in the instrument cluster's entertainment list ---- */
+/* ki_track.h. KIListContent's send (vtable entry 18) is wrapped: while CarPlay's 0x80 is the source and the list is
+ * HmiMain's "AUX active" one, its first rows are sent with our title and artist. Only the rows' text pointers change,
+ * and only during HmiMain's own call; HmiMain's list, its rows, focus and closing stay as they are. A new title while
+ * that list is up: HmiMain is told to send the list again (its own "needs update" flags, which also give it a new
+ * list number). Only in the build whose code was read, checked by fingerprint. */
+typedef int (*KiSend)(void*, unsigned, unsigned, unsigned);
+enum { KI_LIST_UP_MS = 10000, KI_CONTENT_AT = 1016 };
+static unsigned long* g_ki_slot = 0;
+static KiSend g_ki_orig = 0;                       /* kept after restore */
+static int* g_ki_needs = 0; static int* g_ki_vis = 0; static void** g_ki_dev = 0;
+static unsigned g_ki_shown = 0;                    /* now playing's number in the list on the cluster, 0 none */
+static unsigned long g_ki_ms = 0;
+static int g_ki_logged = 0;
+static KiList g_ki_list;                           /* mfl_wheel=list */
+static int g_ki_listed = 0;                        /* what is on the cluster is the queue */
+static int ki_source_ok() { return g_cp_busy && g_cp_busy() && media_held() && g_ent_seen && !g_ent_gone_ms && g_v.st == V_IDLE; }
+static unsigned ki_put(char* t, unsigned n, const KiChar* c, int len) {
+    t[n++] = '"';
+    for (int i = 0; i < len && i < 48; ++i) t[n++] = c[i] >= 0x20 && c[i] < 0x7f ? (char)c[i] : c[i] == 10 ? '|' : '?';
+    t[n++] = '"'; return n;
+}
+/* The queue in BMW's own look (ki_track.h): our rows for this one call; position and info, which HmiMain sends right after the
+ * content in the same update, stay as we set them and are put back when the next update begins, unless HmiMain has set them
+ * anew by then. */
+static int g_ki_first = -1; static unsigned g_ki_rows_fnv = 0;
+static struct { int on; unsigned short was[3], ours[3]; int style; } g_ki_kept;
+static unsigned short* ki_position() { return (unsigned short*)((char*)*g_ki_dev + KI_POSITION_AT + 58); }
+static int* ki_style() { return (int*)((char*)*g_ki_dev + KI_INFO_AT + 80); }
+static void ki_put_back() {
+    if (!g_ki_kept.on || !g_ki_dev || !*g_ki_dev) return;
+    unsigned short* p = ki_position();
+    if (p[0] == g_ki_kept.ours[0] && p[1] == g_ki_kept.ours[1] && p[2] == g_ki_kept.ours[2]) {
+        for (int i = 0; i < 3; ++i) p[i] = g_ki_kept.was[i];
+        if (*ki_style() == KI_STYLE) *ki_style() = g_ki_kept.style;
+    }
+    g_ki_kept.on = 0;
+}
+/* Fills rows and texts; returns how many. *fnv changes when one of them does. */
+static int ki_fill(KiRow* row, KiText* text, const struct cpl_queue* q, int first, unsigned* fnv) {
+    int n = q->count - first < KI_ROWS ? q->count - first : KI_ROWS;
+    *fnv = (unsigned)first * 31u + (unsigned)q->count;
+    for (int i = 0; i < n; ++i) {
+        char title[128], entry[128];
+        cicplay_queue_title(first + i, title, sizeof title);
+        ki_entry(entry, sizeof entry, first + i, title);
+        int len = ki_text(&text[i], entry);
+        if (!len) { ki_entry(entry, sizeof entry, first + i, ""); len = ki_text(&text[i], entry); }   /* only letters the cluster does not have */
+        KiRow r = {(unsigned short)(first + i + 1), 0, 1, 0, 1, text[i].c, 0};
+        row[i] = r;
+        *fnv = *fnv * 16777619u ^ ki_fnv((const unsigned char*)text[i].c, (unsigned)len * sizeof(KiChar));
+    }
+    return n;
+}
+static int ki_send_list(void* self, unsigned pos, unsigned dev, unsigned x, const struct cpl_queue* q) {
+    static KiText text[KI_ROWS]; static KiRow row[KI_ROWS];
+    unsigned char* rows = (unsigned char*)self + 60; KiRow** at = (KiRow**)((char*)self + 64);
+    unsigned char rows_was = *rows; KiRow* at_was = *at;
+    g_ki_first = ki_first(g_ki_first, g_ki_list.at, q->count);
+    int n = ki_fill(row, text, q, g_ki_first, &g_ki_rows_fnv);
+    unsigned short* p = ki_position();
+    for (int i = 0; i < 3; ++i) g_ki_kept.was[i] = p[i];
+    g_ki_kept.ours[0] = (unsigned short)q->count; g_ki_kept.ours[1] = (unsigned short)(q->index + 1); g_ki_kept.ours[2] = (unsigned short)(g_ki_list.at + 1);
+    for (int i = 0; i < 3; ++i) p[i] = g_ki_kept.ours[i];
+    g_ki_kept.style = *ki_style(); *ki_style() = KI_STYLE; g_ki_kept.on = 1;
+    *rows = (unsigned char)n; *at = row;
+    int rc = g_ki_orig(self, pos, dev, x);
+    if (*at == row) { *rows = rows_was; *at = at_was; }
+    if (g_logs && g_ki_logged < 120) {
+        ++g_ki_logged;
+        char t[160]; unsigned k = put_str(t, 0, "cluster list: ours, entries "); k = put_int(t, k, g_ki_first + 1); k = put_str(t, k, "-"); k = put_int(t, k, g_ki_first + n);
+        k = put_str(t, k, " of "); k = put_int(t, k, q->count); k = put_str(t, k, " playing="); k = put_int(t, k, q->index + 1);
+        k = put_str(t, k, " marked="); k = put_int(t, k, g_ki_list.at + 1); k = put_str(t, k, " rc="); k = put_int(t, k, rc); t[k] = 0; clog(t);
+    }
+    return rc;
+}
+static int ki_send(void* self, unsigned pos, unsigned dev, unsigned x) {
+    unsigned rows = *((unsigned char*)self + 60); char* row = *(char**)((char*)self + 64);
+    int ours = ki_source_ok();
+    if (!pos) ki_put_back();
+    if (!ours || pos || !rows || rows > KI_MAX_ROWS || !row) {
+        if (!pos) g_ki_shown = 0;
+        return g_ki_orig(self, pos, dev, x);
+    }
+    int aux = -1;                                          /* the row that says AUX */
+    for (unsigned i = 0; i < rows; ++i) {
+        const KiChar* c = *(const KiChar**)(row + KI_ROW_BYTES * i + 16);
+        int len = c ? ki_length(c) : -1;
+        if (len > 0 && aux < 0 && ki_has_aux(c, len)) aux = (int)i;
+        if (g_logs && g_ki_logged < 120) {
+            ++g_ki_logged;
+            const unsigned long* r = (const unsigned long*)(row + KI_ROW_BYTES * i);
+            char t[200]; unsigned n = put_str(t, 0, "cluster list row "); n = put_int(t, n, (int)i);
+            n = put_str(t, n, "/"); n = put_int(t, n, (int)rows); n = put_str(t, n, " tag="); n = put_int(t, n, *(const unsigned short*)r);
+            n = put_str(t, n, " type="); n = put_int(t, n, (int)r[1]); n = put_str(t, n, " fmt="); n = put_int(t, n, (int)r[2]);
+            n = put_str(t, n, ","); n = put_int(t, n, (int)r[3]); n = put_str(t, n, " sym="); n = put_int(t, n, (int)r[5]);
+            n = put_str(t, n, " len="); n = put_int(t, n, len); n = put_str(t, n, " ");
+            if (len > 0) n = ki_put(t, n, c, len);
+            t[n] = 0; clog(t);
+        }
+    }
+    if (g_logs && g_ki_logged < 120 && g_ki_dev && *g_ki_dev && (char*)self - KI_CONTENT_AT == (char*)*g_ki_dev) {
+        const char* info = (const char*)*g_ki_dev + 920;   /* KIListInfo: the list's format and its two texts */
+        ++g_ki_logged;
+        char t[220]; unsigned n = put_str(t, 0, "cluster list format="); n = put_int(t, n, *(const int*)(info + 60));
+        n = put_str(t, n, " colour="); n = put_int(t, n, *(const int*)(info + 64));
+        for (int k = 72; k <= 76; k += 4) {
+            const KiChar* c = *(const KiChar* const*)(info + k); int len = c ? ki_length(c) : -1;
+            n = put_str(t, n, " text="); if (len > 0) n = ki_put(t, n, c, len); else n = put_int(t, n, len);
+        }
+        t[n] = 0; clog(t);
+    }
+    static char title[128], artist[128], album[128];       /* HMI thread only */
+    static KiText text[KI_LINES];
+    unsigned number = cicplay_now_playing(title, sizeof title, artist, sizeof artist, album, sizeof album);
+    if (aux >= 0 && number) ki_lines(text, title, artist, album, (int)rows - aux);
+    struct cpl_queue q;
+    g_ki_listed = 0;
+    if (aux >= 0 && number && g_ki_dev && *g_ki_dev && (char*)self - KI_CONTENT_AT == (char*)*g_ki_dev &&
+        ki_list_on(&g_ki_list, (unsigned long)mono_ms()) && cicplay_queue(&q)) {
+        g_ki_listed = 1; g_ki_shown = number; g_ki_ms = (unsigned long)mono_ms();
+        if (g_ki_list.at >= q.count) g_ki_list.at = q.count - 1;
+        return ki_send_list(self, pos, dev, x, &q);
+    }
+    g_ki_first = -1;
+    if (aux < 0 || !number || text[0].length <= 0) { g_ki_shown = 0; return g_ki_orig(self, pos, dev, x); }
+    KiChar* kept[KI_LINES] = {0}; KiChar** at[KI_LINES] = {0};
+    int* dim[KI_LINES] = {0};                              /* format 1 is 1 in text that is only there to be read: the cluster draws it dim */
+    for (int k = 0; k < KI_LINES && (unsigned)(aux + k) < rows; ++k) {
+        at[k] = (KiChar**)(row + KI_ROW_BYTES * (aux + k) + 16);
+        if (!*at[k] || ki_length(*at[k]) < 0) { at[k] = 0; break; }
+        kept[k] = *at[k]; *at[k] = text[k].c;
+        int* f = (int*)(row + KI_ROW_BYTES * (aux + k) + 8);
+        if (*f == 1) { dim[k] = f; *f = 0; }
+    }
+    int rc = g_ki_orig(self, pos, dev, x);
+    for (int k = 0; k < KI_LINES; ++k) {
+        if (at[k] && *at[k] == text[k].c) *at[k] = kept[k];
+        if (dim[k]) *dim[k] = 1;
+    }
+    g_ki_shown = number; g_ki_ms = (unsigned long)mono_ms();
+    if (g_logs && g_ki_logged < 120) {
+        ++g_ki_logged;
+        char t[160]; unsigned n = put_str(t, 0, "cluster list sent with ours, first row "); n = put_int(t, n, aux);
+        n = put_str(t, n, " rc="); n = put_int(t, n, rc); n = put_str(t, n, " uses="); n = put_int(t, n, text[0].uses - 0x100000);
+        n = put_str(t, n, " thread="); n = put_int(t, n, (int)pthread_self()); n = put_str(t, n, " ");
+        n = ki_put(t, n, text[0].c, text[0].length); t[n] = 0; clog(t);
+    }
+    return rc;
+}
+static int ki_hooked() { return g_ki_slot != 0; }
+/* HmiMain sends the list again, if it is up. */
+static void ki_again(unsigned long now) {
+    if (g_ki_slot && g_ki_shown && g_ki_needs && g_ki_vis && now - g_ki_ms < (unsigned long)KI_LIST_UP_MS) { *g_ki_vis = 1; *g_ki_needs = 1; }
+}
+static int ki_turn(int down, unsigned long now) {
+    struct cpl_queue q;
+    if (!cicplay_queue(&q)) return 0;
+    ki_list_step(&g_ki_list, down, q.index, q.count, now);
+    if (g_logs && g_ki_logged < 120) { ++g_ki_logged; clog_val("cluster list: queue, marked entry", g_ki_list.at); }
+    /* The same rows on the cluster already: only the mark moves, as in BMW's own list, without a new list number. */
+    static KiText text[KI_ROWS]; static KiRow row[KI_ROWS]; unsigned fnv;
+    int first = ki_first(g_ki_first, g_ki_list.at, q.count);
+    ki_fill(row, text, &q, first, &fnv);
+    if (g_ki_listed && first == g_ki_first && fnv == g_ki_rows_fnv && g_ki_slot && g_ki_needs) *g_ki_needs = 1;
+    else ki_again(now);
+    return 1;
+}
+/* A push with the list up: plays the marked entry. 0: nothing to pick, the push has its usual action. */
+static int ki_pick(unsigned long now) {
+    struct cpl_queue q;
+    if (!ki_list_on(&g_ki_list, now) || !cicplay_queue(&q)) return 0;
+    g_ki_list.on = 0;
+    if (g_ki_list.at == q.index || g_ki_list.at >= q.count) return 0;
+    clog_val("cluster list: queue, entry picked", g_ki_list.at);
+    return g_cp_input(CICPLAY_IN_QUEUE, g_ki_list.at, 0) == 0;
+}
+/* HMI thread, every tick. */
+static void ki_tick(long now) {
+    if (g_ki_listed && !ki_list_on(&g_ki_list, (unsigned long)now)) { g_ki_listed = 0; ki_again((unsigned long)now); }
+    if (!g_ki_slot || !g_ki_shown || !g_ki_needs || !g_ki_vis) return;
+    if ((unsigned long)now - g_ki_ms > (unsigned long)KI_LIST_UP_MS || !ki_source_ok()) { g_ki_shown = 0; return; }
+    char title[128];
+    unsigned number = cicplay_now_playing(title, sizeof title, 0, 0, 0, 0);
+    if (!number || number == g_ki_shown) return;
+    g_ki_shown = number;                                   /* once per change, whether HmiMain sends it or not */
+    *g_ki_vis = 1; *g_ki_needs = 1;
+    if (g_logs && g_ki_logged < 120) { ++g_ki_logged; clog("cluster list: new track, HmiMain asked to send the list again"); }
+}
+static void ki_install(void* self) {
+    if (g_ki_slot || !self) return;
+    if (!g_iba_profile || !str_eq(g_iba_profile->name, "B1107-501-1123B (F10 1107)")) { clog("cluster track: not read in this HmiMain, no hook"); return; }
+    unsigned long* vt = (unsigned long*)dlsym(self, "_ZTVN17CStbKombiMiscFkts14CKIListContentE");
+    g_ki_needs = (int*)dlsym(self, "_ZN13CPeerICWindow14m_bNeedsUpdateE");
+    g_ki_vis = (int*)dlsym(self, "_ZN13CPeerICWindow23m_bAnyVisibilityChangedE");
+    g_ki_dev = (void**)dlsym(self, "_ZN13CPeerICWindow16m_pKombiMiscFktsE");
+    int ok = vt && vt[18] == kKiCode1123B[0].at;
+    for (unsigned i = 0; ok && i < IBA_N(kKiCode1123B); ++i)
+        ok = ki_fnv((const unsigned char*)kKiCode1123B[i].at, kKiCode1123B[i].bytes) == kKiCode1123B[i].fnv;
+    if (ok) {
+        g_ki_orig = (KiSend)vt[18]; g_ki_slot = vt + 18; g_ki_shown = 0; g_ki_logged = 0;
+        *g_ki_slot = (unsigned long)&ki_send;              /* one aligned store */
+    }
+    clog_val("cluster track hook", ok ? (g_ki_needs && g_ki_vis ? 1 : 2) : 0);
+}
+static void ki_restore() {
+    if (g_ki_slot && *g_ki_slot == (unsigned long)&ki_send) *g_ki_slot = (unsigned long)g_ki_orig;
+    ki_put_back();
+    g_ki_slot = 0; g_ki_shown = 0; g_ki_list.on = 0; g_ki_listed = 0; g_ki_first = -1;
 }
 
 /* ---- steering-wheel single-button hooks (CPTTButton1 + CTelephoneButton) ----
@@ -3956,6 +4183,7 @@ static void keys_install() {
         if (ok && g_kh_next[k]) clog_val(k ? "keys panel: in front of another plugin's hook" : "keys mfl: in front of another plugin's hook", (int)g_kh_next[k]);
     }
     roller_install(self);
+    ki_install(self);
     tuiv_install(self);
     gps_install(self);
 }
@@ -3971,6 +4199,7 @@ static void keys_restore() {
     if (g_key_held && g_cp_input) { g_cp_input(CICPLAY_IN_BUTTON, g_key_held - 1, 0); }
     g_key_held = 0;
     roller_restore();
+    ki_restore();
     ptt_restore();
     tel_restore();
     tui_key_restore();
