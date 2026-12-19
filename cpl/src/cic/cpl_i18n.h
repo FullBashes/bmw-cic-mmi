@@ -176,26 +176,26 @@ static const char kCplSetWords[] =
     CPL_MSG_S_NOT_SAVED "|" CPL_MSG_AUTO_CRASH "|" CPL_MSG_AUTO_NO_HMI "|" CPL_MSG_AUTO_NO_USB "|" CPL_MSG_AUTO_PAUSE "|"
     CPL_MSG_S_KEEPPIC "|" CPL_MSG_S_NAV "\n"   /* en */
     "Max. FPS|Audiopuffer|Bildschirmsynchronisierung|Autostart|Lenkrad|Protokolle|Ein|Aus|Links|Rechts|"
-    "FPS, Audiopuffer, Synchronisierung, Lenkrad: ab dem nächsten Verbinden|Gespeichert, ab dem nächsten Verbinden|"
+    "FPS, Lenkrad: ab dem nächsten Verbinden|Gespeichert, ab dem nächsten Verbinden|"
     "Nicht gespeichert|Absturz|HMI fehlt|USB fehlt|Pause|Radio mit CarPlay|NAV öffnet CarPlay\n"   /* de */
     "FPS max.|Tampon audio|Recopie de l'écran|Ouverture auto|Volant|Journaux|Activé|Désactivé|À gauche|À droite|"
-    "FPS, tampon audio, recopie, volant : à la prochaine connexion|Enregistré, à la prochaine connexion|"
+    "FPS, volant : à la prochaine connexion|Enregistré, à la prochaine connexion|"
     "Non enregistré|plantage|HMI absent|USB absent|pause|Radio avec CarPlay|NAV ouvre CarPlay\n"   /* fr */
     "FPS max|Buffer audio|Duplica schermo|Avvio automatico|Volante|Registri|Attivo|Disattivo|A sinistra|A destra|"
-    "FPS, buffer audio, duplicazione, volante: dal prossimo collegamento|Salvato, dal prossimo collegamento|"
+    "FPS, volante: dal prossimo collegamento|Salvato, dal prossimo collegamento|"
     "Non salvato|errore|HMI assente|USB assente|pausa|Radio con CarPlay|NAV apre CarPlay\n"   /* it */
     "FPS máx.|Búfer de audio|Duplicar pantalla|Autoinicio|Volante|Registros|Activado|Desactivado|A la izquierda|"
-    "A la derecha|FPS, búfer de audio, duplicación, volante: desde la próxima conexión|"
+    "A la derecha|FPS, volante: desde la próxima conexión|"
     "Guardado, desde la próxima conexión|No guardado|bloqueo|HMI ausente|USB ausente|pausa|Radio con CarPlay|"
     "NAV abre CarPlay\n"   /* es */
     "Max. FPS|Audiobuffer|Schermsynchronisatie|Auto-openen|Stuur|Logbestanden|Aan|Uit|Links|Rechts|"
-    "FPS, audiobuffer, synchronisatie, stuur: vanaf de volgende verbinding|Opgeslagen, vanaf de volgende verbinding|"
+    "FPS, stuur: vanaf de volgende verbinding|Opgeslagen, vanaf de volgende verbinding|"
     "Niet opgeslagen|crash|HMI ontbreekt|USB ontbreekt|pauze|Radio met CarPlay|NAV opent CarPlay\n"   /* nl */
     "FPS máx.|Buffer de áudio|Duplicação do ecrã|Início auto|Volante|Registos|Ligado|Desligado|À esquerda|À direita|"
-    "FPS, buffer de áudio, duplicação, volante: na próxima ligação|Guardado, na próxima ligação|"
+    "FPS, volante: na próxima ligação|Guardado, na próxima ligação|"
     "Não guardado|falha|HMI ausente|USB ausente|pausa|Rádio com CarPlay|NAV abre o CarPlay\n"   /* pt */
     "Maks. FPS|Bufor dźwięku|Dublowanie ekranu|Autostart|Kierownica|Logi|Włączone|Wyłączone|Po lewej|Po prawej|"
-    "FPS, bufor dźwięku, dublowanie, kierownica: od następnego połączenia|Zapisano, od następnego połączenia|"
+    "FPS, kierownica: od następnego połączenia|Zapisano, od następnego połączenia|"
     "Nie zapisano|awaria|brak HMI|brak USB|pauza|Radio z CarPlay|NAV otwiera CarPlay\n";   /* pl */
 
 /* Appends settings word (CPL_S_*) in lang to out (at most cap - 1 bytes in all); returns the new length. */

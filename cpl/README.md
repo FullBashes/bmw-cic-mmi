@@ -110,8 +110,6 @@ to the list, which shows the new value. Back goes up one page:
 | Row | Choices | File in `/mnt/hbdebug/cpl` | Takes effect |
 | --- | --- | --- | --- |
 | Max FPS | 10, 15, 20, 25, 30, 45, 60 | `maxfps.txt` | next Connect |
-| Audio buffer | 200, 300, 400, 500, 700, 1000 ms | `dra300_ms.txt` | next Connect |
-| Screen mirroring | On / Off | `mirror.on` | next Connect |
 | Steering wheel | Left / Right | `drive.txt` | next Connect |
 | Auto-open | On / Off | `autostart.off` | at once |
 | Logging | On / Off | `logs.on` | at once |
@@ -126,10 +124,10 @@ to the list, which shows the new value. Back goes up one page:
   there on the stick shows as On.
 
 The files are written by a thread of their own (temporary file, then rename), never by the HMI thread; the line
-under the list shows "Saved, from the next Connect" (for the four read at Connect) or "Not saved" when that is done. If auto-open cannot run, its row
+under the list shows "Saved, from the next Connect" (for the two read at Connect) or "Not saved" when that is done. If auto-open cannot run, its row
 says why: "Auto-open: Off (crash)", "(noHMI)", "(noUSB)" or "(pause)". A stick installed later still sets these files
-from its `CPLSET/`: `dra300_ms.txt` and the files its `switches.list` names (`maxfps.txt`, `autostart.off`, `mirror.on`,
-`keeppic.on`) as the stick has them, removed when it has none; `drive.txt`, `logs.on` and `buttons.txt` only when the
+from its `CPLSET/`: the files its `switches.list` names (`maxfps.txt`, `autostart.off`, `keeppic.on`) as the stick
+has them, removed when it has none; `drive.txt`, `logs.on` and `buttons.txt` only when the
 stick has them. The pages are
 plain RHMI states with buttons and labels, like the main page, opened with their actionEvent. Each page's title is its
 hmiState's `textModel` (BMW's RHMI attribute for a state's title, so it can be translated), with the English title in

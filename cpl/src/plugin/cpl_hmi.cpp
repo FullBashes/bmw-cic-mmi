@@ -5213,7 +5213,9 @@ static int ao_set(int on) {
  * wheel are files read at Connect: written by set_writer (a thread of its own, temporary file + rename), so a sleeping
  * HDD never holds the HMI thread. Auto-open and logging act at once. Page 600's last two rows (actions 700, 701, models
  * 710, 711) open 720 and 730 (702..705): Radio with CarPlay (keeppic.on) and NAV opens CarPlay (buttons.txt
- * nav_outside, maps or stock). Both act at once too, and set_writer writes their file. */
+ * nav_outside, maps or stock). Both act at once too, and set_writer writes their file.
+ * Audio buffer and screen mirroring (rows 1 and 2: 522, 523, pages 620 and 630) are not on the pages: 2026.12.16 removed
+ * both files (the buffer is CPL_DRA300_MS, mirroring is gone). Their slots stay so every other number is as it was. */
 enum {
     SET_ROWS = 8, SET_ROWS1 = 6, SET_FPS_N = 7, SET_AUD_N = 6,
     SET_ACTIONS = 34, SET_A2 = 28,                         /* 0..27: actions 520..547, 28..33: 700..705 */
@@ -5230,7 +5232,8 @@ static const unsigned char kSetWord[SET_ROWS] = {CPL_S_FPS, CPL_S_AUDIO, CPL_S_M
                                                  CPL_S_KEEPPIC, CPL_S_NAV};
 static const unsigned short kSetFps[SET_FPS_N] = {10, 15, 20, 25, 30, 45, 60};
 static const unsigned short kSetAudMs[SET_AUD_N] = {200, 300, 400, 500, 700, 1000};
-static const char* const kSetFile[4] = {CPL_FPS_TXT, CPL_DRA300_MS_TXT, CPL_MIRROR_ON, CPL_DRIVE_TXT};   /* by row */
+static const char* const kSetFile[4] = {CPL_FPS_TXT, 0, 0, CPL_DRIVE_TXT};   /* by row (rows 1 and 2: gone) */
+static int set_gone(int row) { return row == SR_AUDIO || row == SR_MIRROR; }
 static volatile int g_set_val[SET_ROWS];       /* fps, ms, mirror 0/1, drive 0 LHD / 1 RHD, auto-open, logs, keeppic,
                                                   nav (nav_outside not stock) 0/1 */
 static volatile int g_set_note = 0;            /* page 600's note: 0 what needs a new Connect, 1 saved, 2 not saved */
@@ -5258,8 +5261,6 @@ static void set_load() {
     if (g_set_mtx_ready) { pthread_mutex_lock(g_set_mtx); busy = g_set_busy; pthread_mutex_unlock(g_set_mtx); }
     if (!busy) {   /* else set_writer is still at it: the files are older than g_set_val */
         g_set_val[SR_FPS] = set_read_int(CPL_FPS_TXT, CPL_FPS);
-        g_set_val[SR_AUDIO] = set_read_int(CPL_DRA300_MS_TXT, CPL_DRA300_MS);
-        g_set_val[SR_MIRROR] = file_exists(CPL_MIRROR_ON);
         g_set_val[SR_DRIVE] = set_read_int(CPL_DRIVE_TXT, 0) == 1;
         g_set_val[SR_KEEP] = file_exists(CPL_KEEPPIC_ON);
         if (!g_btn_loaded) buttons_load();   /* before the first Connect: what buttons.txt says, not the defaults */
@@ -5290,6 +5291,7 @@ static unsigned set_auto_why(char* b, unsigned n, unsigned cap) {
 static void set_send(void* app, int row) {
     char b[200];
     for (int r = 0; r < SET_ROWS; ++r) {
+        if (set_gone(r)) continue;                         /* no row on page 600 */
         unsigned n = cpl_set_put(b, 0, sizeof b, kSetWord[r], g_lang);
         n = put_cap(b, n, sizeof b, ": ");
         n = set_value(b, n, sizeof b, r, g_set_val[r]);
@@ -5302,7 +5304,7 @@ static void set_send(void* app, int row) {
     ui(app, SET_M_NOTE, b);
     b[cpl_word_put(b, 0, sizeof b, CPL_W_BTN_SETTINGS, g_lang)] = 0;
     ui(app, SET_M_TITLE, b);
-    if (row < 0 || row >= SET_ROWS) return;
+    if (row < 0 || row >= SET_ROWS || set_gone(row)) return;
     b[cpl_set_put(b, 0, sizeof b, kSetWord[row], g_lang)] = 0;
     int title = row == SR_FPS ? SET_M_FPS : row == SR_AUDIO ? SET_M_AUD
               : row >= SET_ROWS1 ? SET_M_TGL2 + 3 * (row - SET_ROWS1) : SET_M_TGL + 3 * (row - SR_MIRROR);
@@ -5362,7 +5364,7 @@ static const char* set_file(int row) {
     return row == SR_KEEP ? CPL_KEEPPIC_ON : row == SR_NAV ? CPL_BUTTONS_TXT : kSetFile[row];
 }
 static int set_write(int row, int v) {
-    if (row == SR_MIRROR) return v ? set_write_file(CPL_MIRROR_ON, "1\n") : unlink(CPL_MIRROR_ON) == 0 || errno == ENOENT;
+    if (set_gone(row)) return 0;
     if (row == SR_KEEP) return v ? set_write_file(CPL_KEEPPIC_ON, "1\n") : unlink(CPL_KEEPPIC_ON) == 0 || errno == ENOENT;
     if (row == SR_NAV) return set_write_nav(v);
     char t[16]; unsigned n = put_int(t, 0, v); t[n++] = '\n'; t[n] = 0;
@@ -5386,8 +5388,7 @@ static void* set_writer(void*) {
             if (r <= SR_DRIVE) at_connect = 1;
             /* keeppic and nav already act: not saved, they do until a display start or Connect reads the file */
             if (!ok && r <= SR_DRIVE)
-                g_set_val[r] = r == SR_MIRROR ? file_exists(CPL_MIRROR_ON) : r == SR_DRIVE ? set_read_int(CPL_DRIVE_TXT, 0) == 1
-                                              : set_read_int(kSetFile[r], r == SR_FPS ? CPL_FPS : CPL_DRA300_MS);
+                g_set_val[r] = r == SR_DRIVE ? set_read_int(CPL_DRIVE_TXT, 0) == 1 : set_read_int(CPL_FPS_TXT, CPL_FPS);
             if (!ok) note = 2;
         }
         if (note || at_connect) g_set_note = note ? note : 1;   /* else the note stays (nothing waits for a Connect) */
@@ -5420,6 +5421,7 @@ static void set_back(void* app, int row) {
 }
 /* A row was pressed: its choices page. */
 static int set_open(void* app, int row) {
+    if (set_gone(row)) return 0;
     g_set_row = row;
     set_show(app, row);
     host_trigger(app, row >= SET_ROWS1 ? SET_EV_ROW2 + row - SET_ROWS1 : SET_EV_ROW + row);
@@ -5460,6 +5462,7 @@ static int set_action(void* app, int i) {
             v = row == SR_DRIVE ? k % 2 : !(k % 2);
         }
     }
+    if (set_gone(row)) return 0;                           /* a choice of a page that is not there any more */
     if (row == SR_LOGS && g_logs != v) { clog_val("settings: logging", v); return 1; }   /* then hmi_on_logs */
     if (v != g_set_val[row]) {
         clog_val(row == SR_FPS ? "settings: max fps" : row == SR_AUDIO ? "settings: audio buffer ms"

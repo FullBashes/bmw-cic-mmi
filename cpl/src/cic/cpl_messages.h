@@ -50,7 +50,7 @@
 #define CPL_MSG_S_OFF "Off"
 #define CPL_MSG_S_LEFT "Left"
 #define CPL_MSG_S_RIGHT "Right"
-#define CPL_MSG_S_NOTE "FPS, audio buffer, mirroring, steering wheel: from the next Connect"
+#define CPL_MSG_S_NOTE "FPS, steering wheel: from the next Connect"
 #define CPL_MSG_S_SAVED "Saved, from the next Connect"
 #define CPL_MSG_S_NOT_SAVED "Not saved"
 /* Why auto-open does not run, after its On/Off: "Auto-open: Off (crash)" */

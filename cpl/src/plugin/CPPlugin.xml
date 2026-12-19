@@ -17,8 +17,6 @@
       <raAction id="544" /><raAction id="545" /><raAction id="546" /><raAction id="547" />
       <hmiAction id="640" target="600" />
       <hmiAction id="641" target="610" />
-      <hmiAction id="642" target="620" />
-      <hmiAction id="643" target="630" />
       <hmiAction id="644" target="660" />
       <hmiAction id="645" target="670" />
       <hmiAction id="646" target="680" />
@@ -60,8 +58,6 @@
       <hmiState id="600" text="Settings" textModel="584">
         <components>
           <button id="601" action="521" text="" model="550" />
-          <button id="602" action="522" text="" model="551" />
-          <button id="603" action="523" text="" model="552" />
           <button id="604" action="524" text="" model="553" />
           <button id="605" action="525" text="" model="554" />
           <button id="606" action="526" text="" model="555" />
@@ -79,22 +75,6 @@
           <button id="616" action="531" text="" model="562" />
           <button id="617" action="532" text="" model="563" />
           <button id="618" action="533" text="" model="564" />
-        </components>
-      </hmiState>
-      <hmiState id="620" text="Audio buffer" textModel="565">
-        <components>
-          <button id="622" action="534" text="" model="566" />
-          <button id="623" action="535" text="" model="567" />
-          <button id="624" action="536" text="" model="568" />
-          <button id="625" action="537" text="" model="569" />
-          <button id="626" action="538" text="" model="570" />
-          <button id="627" action="539" text="" model="571" />
-        </components>
-      </hmiState>
-      <hmiState id="630" text="Screen mirroring" textModel="572">
-        <components>
-          <button id="632" action="540" text="" model="573" />
-          <button id="633" action="541" text="" model="574" />
         </components>
       </hmiState>
       <hmiState id="660" text="Steering wheel" textModel="575">
@@ -137,8 +117,6 @@
       <actionEvent id="406" action="303" />
       <actionEvent id="650" action="640" />
       <actionEvent id="651" action="641" />
-      <actionEvent id="652" action="642" />
-      <actionEvent id="653" action="643" />
       <actionEvent id="654" action="644" />
       <actionEvent id="655" action="645" />
       <actionEvent id="656" action="646" />
