@@ -111,6 +111,18 @@ ask the phone for its queue and offer to set its position (iAP2 `0x5003`); a pho
 that gets it again without, and where an app has no queue, or the checks above do not hold, the wheel skips as with
 `mfl_wheel=skip`. Both parts are tested in `B1107-501-1123B` only; reports from other builds are welcome.
 
+With `mfl_wheel=list`, the same list also does two things for the phone:
+
+- **Recent calls** (switch `CPLSET/calls-list.on`): the steering-wheel phone button, with no call, puts the phone's recent
+  calls in the list for a while (and opens CarPlay's phone app if CarPlay is on the screen). The wheel moves the mark, a
+  push calls the marked one; left alone, the list goes back to the songs. Missed calls start with "Missed: ", or with
+  `CPLSET/calls-mark.txt` holding `1` "M: ", `2` nothing. CarPlay asks the phone for its recents (iAP2 `0x4170`, at most
+  12) and calls with `0x415A`; a phone that refuses the identification with these gets it again without them.
+- **An incoming call**: while it rings, the list is the caller, "Accept" and "Decline"; a turn of the wheel brings it up,
+  a push on the caller or Accept answers, on Decline declines (one answer per call).
+
+Names and numbers are never logged.
+
 What the apps give (iPhone 16 Pro Max, iOS 27.2.1, December 2026):
 
 | App | Title, artist, album | Queue as a list | Play an entry |
