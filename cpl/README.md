@@ -89,6 +89,7 @@ T2UB Nano. Other RTL8821CU Wi-Fi + Bluetooth dongles should work but are unteste
 See [`CPLSET/buttons.txt`](stick/CPLSET/buttons.txt) on the USB stick. Defaults:
 
 - **iDrive controller** (active while CarPlay is on screen and not under camera/PDC): `menu` (default `home`), `option` (`cic_home`), `media` / `cd` (`now_playing`), `radio` (`stock`), `tel` (`phone`), `nav` (`maps`), `back` (`back`), `knob` (turned: `knob`), `knob_press` (`select`), `tilt_up` / `tilt_down` / `tilt_left` / `tilt_right` (`pan`).
+- **NAV outside CarPlay**: `nav_outside` (default `stock`) is the NAV hardkey while a CarPlay session runs but CarPlay is not on screen (CIC menus, radio, ...): `maps`, `now_playing`, `phone` or `music` opens that CarPlay screen in place of BMW navigation; `stock` keeps BMW navigation. Inside BMW navigation NAV stays BMW's (map / menu), not under camera/PDC either, and without a session NAV is always BMW's. On other screens the plugin finds, in HmiMain's own code, the two calls the main menu's NAV function makes to open the navigation, and takes only those (`nav_outside (main menu)` in the log; if they are not found NAV stays BMW's).
 - **Steering wheel / center stack**: `mfl_voice` / `ptt` (`siri`), `mfl_tel` (`call`), `mfl_skip` (`skip`), `panel_skip` (`skip`), and on F-series wheels `mfl_wheel` / `wheel` (scroll wheel turned: `skip`, one track a flick), `mfl_wheel_press` / `wheel_press` (short push: `play_pause`), `mfl_wheel_hold` / `wheel_hold` (held 0.7 s or longer, sent on the release: `stock`, nothing).
 - **Two-way inputs** (`mfl_skip`, `panel_skip`, `mfl_wheel`, `knob`) take `skip`, `knob` (CarPlay's knob, to scroll through lists and icons) or `stock`. `mfl_wheel_inverted=1` (default `0`) turns the scroll wheel the other way round (`skip`: up = next, down = previous; `knob`: the knob turns the other way); `mfl_wheel_up` / `mfl_wheel_down` set on their own are not swapped. Each direction can also have a single action of its own: `mfl_skip_next`, `mfl_skip_prev`, `panel_skip_next`, `panel_skip_prev`, `mfl_wheel_up`, `mfl_wheel_down`, `knob_left`, `knob_right`.
 - **Single actions**: `stock` (pass through to CIC; nothing at all for `back`, `knob`, `knob_press`, `tilt_*`, `mfl_wheel_hold` and for one direction of an input CarPlay uses), `home`, `back`, `select` (the knob's push), `knob_left` / `knob_right` (one step), `pan` (`tilt_*` only), `cic_home` (leave CarPlay to CIC Main Menu), `maps`, `now_playing`, `phone`, `music`, `siri`, `play_pause`, `play`, `pause`, `next`, `prev`, `call` (answer/end active call even when hidden, else CarPlay Phone), `call_only` (answer/end calls, else stock CIC), `call_accept`, `call_end`, `mute`.
@@ -114,12 +115,22 @@ to the list, which shows the new value. Back goes up one page:
 | Steering wheel | Left / Right | `drive.txt` | next Connect |
 | Auto-open | On / Off | `autostart.off` | at once |
 | Logging | On / Off | `logs.on` | at once |
+| Radio with CarPlay | On / Off | `keeppic.on` | at once |
+| NAV opens CarPlay | On / Off | `buttons.txt` (`nav_outside=maps` / `stock`) | at once |
 
-The four files are written by a thread of their own (temporary file, then rename), never by the HMI thread; the line
-under the list shows "Saved, from the next Connect" or "Not saved" when that is done. If auto-open cannot run, its row
+- **Radio with CarPlay**: another audio source picked in the CIC (RADIO, ...) while CarPlay plays no longer closes
+  CarPlay. Its picture stays (hidden while the CIC shows its own screens) over the other source's sound, and the
+  phone's media is paused; MEDIA on the CarPlay page brings CarPlay's sound back.
+- **NAV opens CarPlay**: the NAV hardkey opens CarPlay Maps while a CarPlay session runs but CarPlay is not on screen
+  (see `nav_outside` under Button remapping). On sets the line to `maps`, Off to `stock`; another CarPlay screen set
+  there on the stick shows as On.
+
+The files are written by a thread of their own (temporary file, then rename), never by the HMI thread; the line
+under the list shows "Saved, from the next Connect" (for the four read at Connect) or "Not saved" when that is done. If auto-open cannot run, its row
 says why: "Auto-open: Off (crash)", "(noHMI)", "(noUSB)" or "(pause)". A stick installed later still sets these files
-from its `CPLSET/`: `dra300_ms.txt` and the files its `switches.list` names (`maxfps.txt`, `autostart.off`, `mirror.on`)
-as the stick has them, removed when it has none; `drive.txt` and `logs.on` only when the stick has them. The pages are
+from its `CPLSET/`: `dra300_ms.txt` and the files its `switches.list` names (`maxfps.txt`, `autostart.off`, `mirror.on`,
+`keeppic.on`) as the stick has them, removed when it has none; `drive.txt`, `logs.on` and `buttons.txt` only when the
+stick has them. The pages are
 plain RHMI states with buttons and labels, like the main page, opened with their actionEvent. Each page's title is its
 hmiState's `textModel` (BMW's RHMI attribute for a state's title, so it can be translated), with the English title in
 `text`; the texts come from libcicplay.so, which the Settings button loads as Connect does.
