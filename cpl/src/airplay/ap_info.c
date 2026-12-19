@@ -308,15 +308,14 @@ static int clamp(int v, int lo, int hi)
     return v < lo ? lo : v > hi ? hi : v;
 }
 
-static struct ap_pl *area(const struct airplay_view_area *a, bool safe)
+static struct ap_pl *area(const struct airplay_view_area *a, bool draw_outside)
 {
     struct ap_pl *d = ap_pl_dict();
     ap_pl_set(d, "widthPixels", ap_pl_uint((uint64_t)a->width));
     ap_pl_set(d, "heightPixels", ap_pl_uint((uint64_t)a->height));
     ap_pl_set(d, "originXPixels", ap_pl_uint((uint64_t)a->x));
     ap_pl_set(d, "originYPixels", ap_pl_uint((uint64_t)a->y));
-    if (safe)
-        ap_pl_set(d, "drawUIOutsideSafeArea", ap_pl_bool(true));
+    ap_pl_set(d, "drawUIOutsideSafeArea", ap_pl_bool(draw_outside));
     return d;
 }
 
@@ -330,6 +329,7 @@ struct display_desc {
     const char *initial_url; /* what the phone draws there, or NULL */
     const struct airplay_view_area *areas; /* NULL/0: one, the whole display */
     int area_count, initial_area;
+    bool automatic_look;
 };
 
 static struct ap_pl *display(const struct display_desc *dd)
@@ -354,6 +354,12 @@ static struct ap_pl *display(const struct display_desc *dd)
     ap_pl_set(d, "heightPhysical", ap_pl_uint((uint64_t)clamp(height_mm, 1, 2000)));
     ap_pl_set(d, "features", ap_pl_uint(dd->features));
     ap_pl_set(d, "primaryInputDevice", ap_pl_uint(dd->primary_input));
+    if (dd->automatic_look) {   /* 0 = automatic; without these iOS ignores setNightMode (ChairPlay's finding) */
+        static const char *const keys[4] = {"uiAppearanceMode", "uiAppearanceSetting", "mapAppearanceMode",
+                                            "mapAppearanceSetting"};
+        for (int i = 0; i < 4; i++)
+            ap_pl_set(d, keys[i], ap_pl_uint(0));
+    }
     /* Each view area has an equal safe area, in display coordinates like the
      * area itself (AirPlayInfoPlist.areaDict with no safe-area insets). */
     const struct airplay_view_area whole = {0, 0, w, h};
@@ -362,7 +368,8 @@ static struct ap_pl *display(const struct display_desc *dd)
     for (int i = 0; i < count; i++) {
         const struct airplay_view_area *a = dd->area_count > 0 ? &dd->areas[i] : &whole;
         struct ap_pl *view = area(a, false);
-        ap_pl_set(view, "safeArea", area(a, true));
+        /* false: iOS draws black behind the rounded corners of its UI; true showed its wallpaper there. */
+        ap_pl_set(view, "safeArea", area(a, false));
         ap_pl_append(areas, view);
     }
     ap_pl_set(d, "viewAreas", areas);
@@ -390,6 +397,7 @@ static struct ap_pl *main_display(const struct airplay_config *cfg)
         .areas = cfg->view_areas,
         .area_count = cfg->view_area_count,
         .initial_area = cfg->initial_view_area,
+        .automatic_look = cfg->automatic_look,
     };
     return display(&dd);
 }

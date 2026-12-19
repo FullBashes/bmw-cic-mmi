@@ -1,4 +1,5 @@
-/* Steering wheel with a scroll wheel (F-series): turn = next / previous, push = play / pause by default (buttons.txt).
+/* Steering wheel with a scroll wheel (F-series): turn = BMW's track list (track_list.h) or next / previous,
+ * push = play / pause (buttons.txt).
  *
  * HmiMain's proxies CPxyControlElementsMFL::CRotarySteps and ::CRotaryPress (MOST FBlock 0x15 instance 02, functions
  * C30 and C31). Same shape as the skip keys' proxies: handler in vtable entry 8, its getter 0x50 bytes before it, the
@@ -16,7 +17,8 @@ enum {
     ROLLER_OWNER_MS = 1000,   /* a message reaches several proxy instances: only one is listened to */
     ROLLER_PUSH_MS = 700      /* a longer push is not ours */
 };
-enum { ROLLER_NONE = 0, ROLLER_NEXT = 1, ROLLER_PREVIOUS = 2, ROLLER_SHORT_PUSH = 3 };
+enum { ROLLER_NONE = 0, ROLLER_NEXT = 1, ROLLER_PREVIOUS = 2, ROLLER_SHORT_PUSH = 3, ROLLER_LONG_PUSH = 4 };
+enum { ROLLER_LONG_MS = 1500 };   /* held this long: the cluster arrows on / off */
 
 struct RollerOwner { const void* self; unsigned long ms; };
 struct Roller {
@@ -43,6 +45,14 @@ static int roller_turn(Roller* r, const void* self, unsigned raw, unsigned long 
     if (same) return ROLLER_NONE;
     return dir > 0 ? ROLLER_PREVIOUS : ROLLER_NEXT;        /* as in a track list: down is the next one */
 }
+/* For a list: every step counts. Returns how far down (below 0: up). */
+static int roller_list(Roller* r, const void* self, unsigned raw, unsigned long now) {
+    if (!roller_owner(&r->turn, self, now)) return 0;
+    int n = roller_steps(raw);
+    if (!n) return 0;
+    r->dir = n > 0 ? 1 : -1; r->step_ms = now;
+    return n > 3 ? -3 : n < -3 ? 3 : -n;
+}
 static int roller_push(Roller* r, const void* self, int v, unsigned long now) {
     if (!roller_owner(&r->push, self, now)) return ROLLER_NONE;
     if (v == 1) {
@@ -51,7 +61,8 @@ static int roller_push(Roller* r, const void* self, int v, unsigned long now) {
     }
     if (v != 0 || !r->down) return ROLLER_NONE;
     r->down = 0;
-    return now - r->down_ms < (unsigned long)ROLLER_PUSH_MS ? ROLLER_SHORT_PUSH : ROLLER_NONE;
+    if (now - r->down_ms < (unsigned long)ROLLER_PUSH_MS) return ROLLER_SHORT_PUSH;
+    return now - r->down_ms >= (unsigned long)ROLLER_LONG_MS ? ROLLER_LONG_PUSH : ROLLER_NONE;
 }
 
 enum { ROLLER_GETTER_BYTES = 0x50 };

@@ -17,7 +17,7 @@
  *   mfl_tel=call
  *   mfl_skip=skip
  *   panel_skip=skip
- *   mfl_wheel=skip
+ *   mfl_wheel=list
  *   mfl_wheel_press=play_pause
  *
  * Missing entries keep their defaults. Invalid lines are reported via the optional
@@ -62,7 +62,8 @@ enum CplButtonAction {
     CPL_ACT_MUTE = 18,       /* HID Telephony Phone Mute */
     CPL_ACT_SKIP = 19,       /* 2-way track skip (mfl_skip / panel_skip / mfl_wheel only) */
     CPL_ACT_SELECT = 20,     /* CarPlay Select (the knob's push, down/up) */
-    CPL_ACT_COUNT = 21
+    CPL_ACT_LIST = 21,       /* BMW's track list in the cluster (mfl_wheel only) */
+    CPL_ACT_COUNT = 22
 };
 
 enum CplButtonParseErr {
@@ -113,7 +114,7 @@ static void cpl_buttons_defaults(struct CplButtonConfig* cfg) {
     cfg->action[CPL_BTN_MFL_TEL] = CPL_ACT_CALL;
     cfg->action[CPL_BTN_MFL_SKIP] = CPL_ACT_SKIP;
     cfg->action[CPL_BTN_PANEL_SKIP] = CPL_ACT_SKIP;
-    cfg->action[CPL_BTN_MFL_WHEEL] = CPL_ACT_SKIP;
+    cfg->action[CPL_BTN_MFL_WHEEL] = CPL_ACT_LIST;
     cfg->action[CPL_BTN_MFL_WHEEL_PRESS] = CPL_ACT_PLAY_PAUSE;
 }
 
@@ -133,7 +134,7 @@ static const char* cpl_action_name(int act) {
         "siri",
         "play_pause", "play", "pause", "next", "prev",
         "call", "call_only", "call_accept", "call_end", "mute",
-        "skip", "select"
+        "skip", "select", "list"
     };
     return (act >= 0 && act < CPL_ACT_COUNT) ? kNames[act] : "?";
 }
@@ -158,10 +159,11 @@ static int cpl_button_is_skip_pair(int btn) {
 
 static int cpl_button_action_valid(int btn, int act) {
     if (btn < 0 || btn >= CPL_BTN_COUNT || act < 0 || act >= CPL_ACT_COUNT) return 0;
+    if (act == CPL_ACT_LIST) return btn == CPL_BTN_MFL_WHEEL;
     if (cpl_button_is_skip_pair(btn)) {
-        return act == CPL_ACT_STOCK || act == CPL_ACT_SKIP;
+        return act == CPL_ACT_STOCK || act == CPL_ACT_SKIP || (act == CPL_ACT_LIST && btn == CPL_BTN_MFL_WHEEL);
     }
-    return act != CPL_ACT_SKIP;
+    return act != CPL_ACT_SKIP && act != CPL_ACT_LIST;
 }
 
 static int cpl_button_parse_id(const char* s, unsigned len) {
@@ -206,6 +208,7 @@ static int cpl_button_parse_action(const char* s, unsigned len) {
     if (cpl_btn_eq_ci(s, len, "mute")) return CPL_ACT_MUTE;
     if (cpl_btn_eq_ci(s, len, "skip")) return CPL_ACT_SKIP;
     if (cpl_btn_eq_ci(s, len, "select")) return CPL_ACT_SELECT;
+    if (cpl_btn_eq_ci(s, len, "list")) return CPL_ACT_LIST;
     return -1;
 }
 

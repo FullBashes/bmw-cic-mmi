@@ -5,6 +5,8 @@
 #  2. CPL/install.sh: logs to the stick, CarPlay's files, its settings.
 #  3. Reboots the CIC only if something changed (so it never loops).
 # Its report goes to the stick only: CPLINSTALL.TXT.
+# Progress is shown on the screen by CPL/cplsplash, which reads /tmp/cpl_progress and quits on its own. Nothing here
+# depends on it: if it cannot start, the installation runs as before, without a picture.
 PATH=/bin:/usr/bin:/sbin:/usr/sbin:/opt/bin:/mnt/EFS_RO/opt/bin:/mnt/EFS_RO/bin:/proc/boot
 export PATH
 umask 022
@@ -22,6 +24,21 @@ flush() {
     /bin/sync 2>/dev/null
     sync 2>/dev/null
 }
+
+prog() { echo "$*" >/tmp/cpl_progress; }
+# Any exit with an error code shows it on the screen.
+trap 'RC=$?; [ "$RC" = 0 ] || prog "ERR ERROR $RC - SEE CPLINSTALL.TXT"; flush' EXIT
+prog "2 STARTING"
+# Not over a running CarPlay: the screen goes back to BMW's menu afterwards, not to CarPlay.
+case "$(pidin -p cicaalive -f n 2>/dev/null)" in
+*cicaalive*) echo "SPLASH_NOT_SHOWN (CarPlay is running)" ;;
+*)
+    if [ -f "$PAY/cplsplash" ] && cp "$PAY/cplsplash" /tmp/cplsplash && chmod 755 /tmp/cplsplash; then
+        LD_LIBRARY_PATH=/usr/lib:/lib:/lib/dll:/proc/boot:$LD_LIBRARY_PATH /tmp/cplsplash "$VER" </dev/null >/dev/null 2>&1 &
+        echo "SPLASH_STARTED"
+    fi
+    ;;
+esac
 
 cp "$PAY/dspload" "$V" && chmod 755 "$V" || {
     echo NO_HELPER
@@ -62,15 +79,19 @@ inst() {
     CHANGED=1
 }
 
+CPL_FAILED=0
 . "$PAY/install.sh"
 
 flush
 if [ "$CHANGED" = 1 ]; then
     echo "INSTALLED_REBOOTING"
+    if [ "$CPL_FAILED" = 1 ]; then prog "ERR NOT COMPLETE - SEE CPLINSTALL.TXT"; else prog "100 DONE - THE CIC RESTARTS NOW"; fi
+    sleep 4
     flush
     "$V" sysreboot
 else
     echo "UP_TO_DATE_NO_REBOOT"
+    if [ "$CPL_FAILED" = 1 ]; then prog "ERR FAILED - SEE CPLINSTALL.TXT"; else prog "100 UP TO DATE - REMOVE THE STICK"; fi
 fi
 flush
 exit 0

@@ -18,6 +18,7 @@ int open(const char*, int, ...);
 int write(int, const void*, unsigned int);
 int close(int);
 int read(int, void*, unsigned int);
+long lseek(int, long, int);
 int fsync(int);
 int unlink(const char*);
 int mkdir(const char*, int);
@@ -107,6 +108,7 @@ void cicplay_watch_stop(void);
 int cicplay_arrivals(void);
 int cicplay_apple_present(void);
 int cicplay_usb_hung(void);
+int cicplay_dongle_lost(void);
 int cicplay_voice_wanted(void);
 void cicplay_voice_connection(int);
 int cicplay_prompt_wanted(void);
@@ -123,14 +125,27 @@ void cicplay_l1_release(const char*);
 void cicplay_l1_assert(const char*);
 unsigned long cicplay_l1_hmi_shows(void);
 int cicplay_take_request_ui(void);
+int cicplay_title(char* out, int size);
+int cicplay_direction2(char* road, int size, int* turn, int* exit_no, unsigned* distance_m, char* dist, int dist_size);
+int cicplay_lanes(struct cpl_lane* out, int max);
+int cicplay_calls(int on);
+int cicplay_ringing(void);
 int cicplay_call_state(void);
+void cicplay_night(int);
+unsigned cicplay_now_playing(char*, unsigned, char*, unsigned, char*, unsigned);
+int cicplay_queue(struct cpl_queue*);
+int cicplay_queue_title(int, char*, unsigned);
+int cicplay_guidance(struct cpl_guidance*);
 }
 
 namespace {
 enum {
     MODEL_STATUS = 382,
     MODEL_SCREEN = 386,
-    EVENT_OPEN_CP = 402, EVENT_MAIN = 406
+    MODEL_DARK_LINE = 399,
+    MODEL_PHONE_ROW = 451, MODEL_PHONES_LINE = 457, /* 451..456 */
+    MODEL_PHONE_CONNECT = 458, MODEL_PHONE_MAIN = 459, MODEL_PHONE_REMOVE = 460, MODEL_PHONE_LINE = 461,
+    EVENT_OPEN_CP = 402, EVENT_MAIN = 406, EVENT_PHONES = 408, EVENT_PHONE = 409
 };
 #endif /* !CPL_HMI_HOST_TEST */
 /* enum airplay_button values (src/airplay/airplay.h), passed through cicplay_input. */
@@ -200,7 +215,9 @@ static int clog(const char* s) {
 }
 static void clog_val(const char* tag, int value) {
     if (!g_logs) return;
-    char b[112]; unsigned n = put_str(b, 0, tag); n = put_str(b, n, "="); n = put_int(b, n, value); b[n] = 0; clog(b);
+    char b[128]; unsigned n = 0;
+    while (tag[n] && n < sizeof(b) - 14) { b[n] = tag[n]; ++n; }   /* a longer tag is cut: "=", the value's 11 characters and the 0 always fit */
+    b[n++] = '='; n = put_int(b, n, value); b[n] = 0; clog(b);
 }
 
 /* ---------------- host shim bridge (CPPlugin.so) ---------------- */
@@ -223,6 +240,7 @@ typedef void (*fn_void)(void);
 typedef int (*fn_int1)(int);
 typedef const char* (*fn_str)(void);
 typedef int (*fn_input)(int, int, int);
+typedef int (*fn_title)(char*, int);
 typedef int (*fn_location)(const struct cpl_location*);
 static fn_int g_cp_start = 0, g_cp_busy = 0, g_cp_video = 0;
 static fn_str g_cp_status = 0, g_cp_result = 0;
@@ -232,6 +250,7 @@ static fn_int1 g_cp_route = 0;
 /* USB watch for auto-open; optional (auto-open is off without them). */
 static fn_int g_cp_watch_start = 0, g_cp_arrivals = 0, g_cp_present = 0;
 static fn_int g_cp_usb_hung = 0;         /* optional: no reconnect after a USB hang without it */
+static fn_int g_cp_dongle_lost = 0;      /* optional: no reconnect when the wireless adapter comes back without it */
 static fn_void g_cp_watch_stop = 0;
 /* Voice (Siri, calls); optional: without both, no audio connection 0x31 and no
  * steering-wheel voice key (see the voice section). */
@@ -253,6 +272,19 @@ static fn_int g_cp_l1_state = 0, g_cp_l1_take = 0;
 static fn_vstr g_cp_l1_release = 0, g_cp_l1_assert = 0;
 typedef unsigned long (*fn_ulong)();
 static fn_ulong g_cp_l1_hmi_shows = 0;   /* optional: HmiMain's show lists so far; menu_hold re-shows only after one */
+static fn_title g_cp_title = 0;         /* optional: the song's title for the cluster's track list */
+typedef int (*fn_direction)(char*, int, int*, int*, unsigned*, char*, int);
+static fn_direction g_cp_direction = 0; /* optional: CarPlay's next turn for the cluster (cluster_dirs.h) */
+typedef int (*fn_lanes)(struct cpl_lane*, int);
+static fn_lanes g_cp_lanes = 0;         /* optional: the lanes of the next turn, for the cluster (lanes.on) */
+typedef int (*fn_calls)(int);
+static fn_calls g_cp_calls = 0;         /* optional: the recent calls in the wheel list (calls-list.on) */
+static int g_calls_shown = 0;           /* the phone button put the recent calls in the wheel list */
+static fn_int g_cp_ringing = 0;         /* optional: an incoming call offered in the wheel list (caller, Accept, Decline) */
+static int g_ring_list;                 /* the wheel list was opened for it */
+/* song-list.on: the wheel shows the songs as a list; without it BMW's own three rows (previous / song / next), as the
+ * owner prefers (car test 20: the list played the wrong song). Read at each Connect. */
+static volatile int g_song_list = 0;
 static fn_int g_cp_take_request_ui = 0;  /* optional: phone -> car requestUI (OEM exit icon) */
 static fn_int g_cp_call_state = 0;       /* optional: CPL_CALL_* for steering-wheel telephone button */
 #ifdef CPL_HMI_HOST_TEST
@@ -295,6 +327,7 @@ static int load_lib(void* app) {
                 g_cp_arrivals = (fn_int)dlsym(h, "cicplay_arrivals");
                 g_cp_present = (fn_int)dlsym(h, "cicplay_apple_present");
                 g_cp_usb_hung = (fn_int)dlsym(h, "cicplay_usb_hung");
+                g_cp_dongle_lost = (fn_int)dlsym(h, "cicplay_dongle_lost");
                 if (!(g_cp_watch_start && g_cp_watch_stop && g_cp_arrivals && g_cp_present))
                     g_cp_watch_start = 0;
                 g_cp_voice_wanted = (fn_int)dlsym(h, "cicplay_voice_wanted");
@@ -327,6 +360,11 @@ static int load_lib(void* app) {
                 g_cp_l1_assert = (fn_vstr)dlsym(h, "cicplay_l1_assert");
                 g_cp_l1_hmi_shows = (fn_ulong)dlsym(h, "cicplay_l1_hmi_shows");
                 g_cp_take_request_ui = (fn_int)dlsym(h, "cicplay_take_request_ui");
+                g_cp_title = (fn_title)dlsym(h, "cicplay_title");
+                g_cp_direction = (fn_direction)dlsym(h, "cicplay_direction2");
+                g_cp_lanes = (fn_lanes)dlsym(h, "cicplay_lanes");
+                g_cp_calls = (fn_calls)dlsym(h, "cicplay_calls");
+                g_cp_ringing = (fn_int)dlsym(h, "cicplay_ringing");
                 g_cp_call_state = (fn_int)dlsym(h, "cicplay_call_state");
                 if (!g_cp_call_state)
                     clog("[cpl.lib.no_call_state] libcicplay has no cicplay_call_state -> steering-wheel tel opens Phone only");
@@ -363,6 +401,7 @@ static void hmi_bind_cicplay() {
     g_cp_arrivals = &cicplay_arrivals;
     g_cp_present = &cicplay_apple_present;
     g_cp_usb_hung = &cicplay_usb_hung;
+    g_cp_dongle_lost = &cicplay_dongle_lost;
     g_cp_voice_wanted = &cicplay_voice_wanted;
     g_cp_voice_conn = &cicplay_voice_connection;
     g_cp_prompt_wanted = &cicplay_prompt_wanted;
@@ -379,6 +418,11 @@ static void hmi_bind_cicplay() {
     g_cp_l1_assert = &cicplay_l1_assert;
     g_cp_l1_hmi_shows = &cicplay_l1_hmi_shows;
     g_cp_take_request_ui = &cicplay_take_request_ui;
+    g_cp_title = &cicplay_title;
+    g_cp_direction = &cicplay_direction2;
+    g_cp_lanes = &cicplay_lanes;
+    g_cp_calls = &cicplay_calls;
+    g_cp_ringing = &cicplay_ringing;
     g_cp_call_state = &cicplay_call_state;
     clog("voice: libcicplay voice exports found");
     clog_val("L1: menu hold only after HmiMain's lists (cicplay_l1_hmi_shows; 0: every 500 ms)", 1);
@@ -493,9 +537,16 @@ static void visible_event(int vis) {
 #include "iba_profiles.h"
 #include "ptt_scan.h"
 #include "mfl_roller.h"
+#include "dark_mode.h"
+#include "ki_track.h"
+#include "live_data.h"
+#include "hud_arrow.h"
 #include "tui_key_scan.h"
 #include "cpl_buttons.h"
 #include "hsct_resolve.h"
+#include "cluster_watch.h"
+#include "cluster_draw.h"
+#include "../bt/bt_phones.h"
 /* HmiMain build profile (iba_profiles.h). 0 until iba_profile_select() found one;
  * until then iba_a() returns the E9x address unchanged. */
 static const IbaProfile* g_iba_profile = 0;
@@ -526,6 +577,12 @@ static const IbaProfile* iba_profile_select() {
 }
 static int auto_busy_control();
 static void auto_tick(void*);
+static void live_tick(long);
+static void dark_tick(long);
+static void ki_tick(long);
+static void hud_tick(long);
+static int hud_needs_tick();
+static void* volatile g_nav_obj = 0;               /* HmiMain's CPxyNavigation, from gps_hook */
 static int auto_is_shutdown();
 static void auto_fail_control(const char*);
 static const char* volatile g_iba_msg = "";
@@ -647,7 +704,9 @@ static void hsct_log(const char* why) {
     n = put_str(b, n, " ("); n = put_str(b, n, why); n = put_str(b, n, ")"); b[n] = 0;
     clog(b);
 }
-static void hsct_changed(void*, void*) { hsct_log("changed"); }
+static void ent_renew_seen();
+static void mute_pause_seen();
+static void hsct_changed(void*, void*) { hsct_log("changed"); ent_renew_seen(); mute_pause_seen(); }
 /* ---- CarPlay's sound: entertainment source 0x80 on the DRA300's decoder 3 ----
  * Connection 0x80: AUX IN of the head unit (FBlock 24.01, HmiMain source 17, entertainment). Its default input is the
  * analog AUX1; the helper auxsrc changes Second's name for it to DEC2, the DRA300's decoder 3, which libcicplay feeds
@@ -1456,6 +1515,31 @@ static unsigned long udiv(unsigned long a, unsigned long b) {
     }
     return q;
 }
+/* Car test 17: CarPlay froze some seconds after the dongle came out (no log line said where). The HMI tick marks each
+ * step; a thread of its own (it calls nothing of BMW's or libcicplay's) logs a step that takes over 8 s, again every
+ * 30 s, and a session without a tick for over 20 s. */
+static const char* volatile g_tw = "none";
+static volatile long g_tw_at = 0, g_tw_in = 0, g_tw_end = 0;
+#define TW(s) (g_tw = (s), g_tw_at = mono_ms())
+static void* tick_watch_thread(void*) {
+    long told_in = 0, told_at = 0, told_gap = 0;
+    for (;;) {
+        struct timespec ts = {2, 0}; nanosleep(&ts, 0);
+        long now = mono_ms(), in = g_tw_in, at = g_tw_at;
+        if (in && now - at > 8000 && (told_in != in || now - told_at > 30000)) {
+            told_in = in; told_at = now;
+            char b[120]; unsigned n = put_str(b, 0, "WATCH: the HMI tick is stuck in "); n = put_str(b, n, g_tw);
+            n = put_str(b, n, " for "); n = put_int(b, n, (int)(now - at)); n = put_str(b, n, " ms"); b[n] = 0; clog(b);
+        }
+        long end = g_tw_end;
+        if (!in && end && g_cp_polling && now - end > 20000 && end != told_gap) {
+            told_gap = end;
+            char b[120]; unsigned n = put_str(b, 0, "WATCH: no HMI tick for "); n = put_int(b, n, (int)(now - end));
+            n = put_str(b, n, " ms (BMW's HMI thread busy elsewhere), last step "); n = put_str(b, n, g_tw); b[n] = 0; clog(b);
+        }
+    }
+    return 0;
+}
 static void exec_timing(long queued, long start, long end) {
     long wait = queued && start > queued ? start - queued : 0, run = end - start;
     if (!g_ex.since) g_ex.since = start;
@@ -1525,6 +1609,8 @@ static void route_set(int on) {
 /* ---------------- automatic flow (start -> playing -> stop) ---------------- */
 #include "auto_player.h"
 static unsigned long g_auto_mtx[16];
+static unsigned long g_hold_mtx[16];      /* hud_phone_hold only */
+static int g_hold_ready = 0;
 static int g_auto_ready = 0, g_auto_shutdown = 1, g_auto_worker = 0, g_auto_joinable = 0, g_auto_tid = 0;
 static int g_auto_command = 0, g_auto_need_tick = 0, g_auto_abort = 0;
 /* The player's phase as of the last tick (under g_auto_mtx): the worker does not give up while it was playing. */
@@ -1542,6 +1628,12 @@ static int auto_is_shutdown() {
 static int auto_busy_control() {
     if (!g_auto_ready) return 0;
     pthread_mutex_lock(g_auto_mtx); int v = g_auto_worker; pthread_mutex_unlock(g_auto_mtx); return v;
+}
+/* The worker is stopping a display (not only running posted jobs, voice or the cluster arrows' ticks). */
+static int auto_stopping() {
+    if (!g_auto_ready) return 0;
+    pthread_mutex_lock(g_auto_mtx); int v = g_auto_worker && g_auto_command == 4; pthread_mutex_unlock(g_auto_mtx);
+    return v || g_auto_player.phase == AUTO_STOPPING;
 }
 static void auto_publish(const char* s) {
     pthread_mutex_lock(g_auto_mtx);
@@ -1794,6 +1886,479 @@ static void prompt_tick(void* app, long now) {
     if (!wanted) { g_p.tries = 0; g_p.retry_at = 0; return; }
     if (g_p.tries < CPL_PROMPT_TRIES && (long)(now - g_p.retry_at) >= 0 && !prompt_issue(P_REQ, now)) prompt_refused(now);
 }
+/* ======================= instrument cluster: log only ======================= */
+/* With cluster.on and logs.on: is the cluster's display (MOST block 0x82) on this car's ring, does HmiMain have its
+ * object for it, and is that connected? cluster_watch.h only reads; nothing is created, called or sent. HMI thread, from
+ * the first CarPlay display on (the connection master is the way in), every 2 s, one log line per change. */
+static int g_cw_state = 0;                       /* 0 not looked yet, 1 on, -1 given up until the HMI restarts */
+static CwVptrs g_cw_v;
+static char g_cw_last[256], g_cw_list[256];
+static unsigned cw_put(char* b, unsigned n, const char* what, unsigned v, int digits) {
+    static const char hx[] = "0123456789abcdef";
+    n = put_str(b, n, what);
+    for (int s = 4 * (digits - 1); s >= 0; s -= 4) b[n++] = hx[(v >> s) & 15];
+    return n;
+}
+static unsigned cw_put_object(char* b, unsigned n, const char* name, const CwObject& o) {
+    n = put_str(b, n, name);
+    if (o.found == CW_OBJ_NONE) return put_str(b, n, " none");
+    n = cw_put(b, n, " inst 0x", o.inst, 2);
+    if (o.found != CW_OBJ_FOUND) return put_str(b, n, " of another type");
+    n = cw_put(b, n, " addr 0x", o.addr, 4);
+    n = put_str(b, n, " state "); n = put_int(b, n, o.state);
+    return put_str(b, n, o.state == 2 ? " (connected)" : o.state == 1 ? " (waiting)" : o.state == 0 ? " (off)" : " (?)");
+}
+static void cw_log_list(const CwResult& r) {     /* all blocks as address.block.instance, 12 a line */
+    char b[200]; unsigned n = 0;
+    for (unsigned i = 0; i < r.reg_n; ++i) {
+        const unsigned char* e = r.reg + 4 * i;
+        if (!n) n = put_str(b, 0, "CLUSTER ring:");
+        n = cw_put(b, n, " ", *(const unsigned short*)e, 4); n = cw_put(b, n, ".", e[2], 2); n = cw_put(b, n, ".", e[3], 2);
+        if (i % 12 == 11 || i + 1 == r.reg_n) { b[n] = 0; clog(b); n = 0; }
+    }
+}
+static void cluster_watch(long now) {
+    static long last = 0;
+    if (g_cw_state < 0 || !g_logs || !g_iba_cm || !g_iba_profile || pthread_self() != g_iba_tid) return;
+    if (last && (unsigned long)(now - last) < 2000UL) return;
+    last = now ? now : 1;
+    if (!file_exists(CPL_CLUSTER_ON)) return;
+    if (!g_cw_state) {
+        /* The offsets are read from this one build. */
+        if (!str_eq(g_iba_profile->name, "B1107-501-1123S (F30 Rev 76617)")) {
+            clog("CLUSTER: not looked at: the layout is known for B1107-501-1123S only"); g_cw_state = -1; return;
+        }
+        void* self = dlopen(0, 2);
+        if (self) {
+            g_cw_v.master = hsct_vptr_from_vtable(dlsym(self, CW_SYM_MASTER));
+            g_cw_v.manager = hsct_vptr_from_vtable(dlsym(self, CW_SYM_MANAGER));
+            g_cw_v.map = hsct_vptr_from_vtable(dlsym(self, CW_SYM_MAP));
+            g_cw_v.hud = hsct_vptr_from_vtable(dlsym(self, CW_SYM_HUD));
+            g_cw_v.hudif = hsct_vptr_from_vtable(dlsym(self, CW_SYM_HUDIF));
+            g_cw_v.vehicle = hsct_vptr_from_vtable(dlsym(self, CW_SYM_VEHICLE));
+            g_cw_v.speed = hsct_vptr_from_vtable(dlsym(self, CW_SYM_SPEED));
+            g_cw_v.kombi = hsct_vptr_from_vtable(dlsym(self, CW_SYM_KOMBI));
+            g_cw_v.selection = hsct_vptr_from_vtable(dlsym(self, CW_SYM_SELECTION));
+        }
+        g_cw_state = 1; clog("CLUSTER: watching, read only");
+    }
+    CwResult r; char b[256]; unsigned n;
+    if (cw_read((unsigned long)g_iba_cm, &g_cw_v, &r) != CW_OK) {
+        clog_val("CLUSTER: not readable, given up, reason", r.err); g_cw_state = -1; return;
+    }
+    n = put_str(b, 0, "CLUSTER: display block 0x82 ");
+    if (!r.reg_n) n = put_str(b, n, "unknown (no device list)");
+    else if (!r.hud_listed) n = put_str(b, n, "NOT on the ring");
+    else { n = cw_put(b, n, "on the ring, addr 0x", r.hud_addr, 4); n = cw_put(b, n, " inst 0x", r.hud_inst, 2); }
+    if (r.hud_listed > 1) { n = put_str(b, n, " x"); n = put_int(b, n, r.hud_listed); }
+    n = cw_put_object(b, n, "; HUD_Terminal", r.hud);
+    n = cw_put_object(b, n, "; HUDInterface", r.hudif);
+    b[n] = 0;
+    if (!str_eq(b, g_cw_last)) { copy_str(g_cw_last, b, sizeof g_cw_last); clog(b); }
+    static int s_selection = -2;
+    int selection = cw_selection(&g_cw_v, &r);
+    if (selection != s_selection) {
+        s_selection = selection; n = put_str(b, 0, "CLUSTER: info display selection ");
+        if (selection < 0) n = put_str(b, n, "not known");
+        else { n = cw_put(b, n, "0x", selection, 4); n = put_str(b, n, selection & 0x400 ? ", Navigation ticked" : ", Navigation NOT ticked"); }
+        b[n] = 0; clog(b);
+    }
+    /* The whole list when its length or a checksum of it changes. */
+    unsigned long sum = 0;
+    for (unsigned i = 0; i < 4 * r.reg_n; ++i) sum = ((sum << 5) | ((sum >> 27) & 31)) ^ r.reg[i];
+    n = put_str(b, 0, "CLUSTER ring: blocks "); n = put_int(b, n, (int)r.reg_n);
+    n = put_str(b, n, ", HmiMain objects "); n = put_int(b, n, (int)r.objects);
+    n = put_str(b, n, ", list "); n = put_hex(b, n, sum); b[n] = 0;
+    if (!str_eq(b, g_cw_list)) { copy_str(g_cw_list, b, sizeof g_cw_list); clog(b); cw_log_list(r); }
+}
+/* ======================= instrument cluster: one test arrow ======================= */
+/* Only with clusterdraw.on, and only once cluster_watch (cluster.on, logs.on) has found the layout to be the known one.
+ * Logic: cluster_draw.h. Here: HmiMain's own message code (addresses of B1107-501-1123S, each checked against its first
+ * 32 bytes), and receivers of ours in the display object's function map for the answers. All on the HMI thread. */
+struct CdCode { unsigned long at; unsigned short sig[16]; };
+enum { CDF_CTOR, CDF_DTOR, CDF_WRITE, CDF_HEADER, CDF_SEND, CDF_FIND, CDF_ADD, CDF_REMOVE,
+       CDF_OUT, CDF_TELEGRAM, CDF_LISTED, CDF_THREAD, CDF_PROXY, CDF_RESEND, CDF_N };
+static const CdCode kCdCode[CDF_N] = {
+    {0x08d1fcccUL, {0x2f86,0x2f96,0x2fc6,0x2fe6,0x4f22,0xc708,0xdc07,0x3c0c,0x6ef3,0x6843,0xd106,0x0103,0x6953,0x1899,0x6fe3,0x4f26}},
+    {0x0820cc80UL, {0x2fe6,0x4f22,0x6ef3,0xd103,0x410b,0x740c,0x6fe3,0x4f26,0x000b,0x6ef6,0x4910,0x08d6,0x2f86,0x2f96,0x2fa6,0x2fe6}},
+    {0x08d64c78UL, {0x2f86,0x2f96,0x2fa6,0x2fb6,0x2fc6,0x2fd6,0x2fe6,0x4f22,0xc722,0xdc22,0x3c0c,0x6ef3,0x6843,0x6d53,0x6963,0x6a73}},
+    {0x08d1b770UL, {0x2f86,0x2f96,0x2fa6,0x2fc6,0x2fe6,0x4f22,0xc72e,0xdc2e,0x3c0c,0x6ef3,0x6943,0x6853,0x5145,0x2118,0x8f11,0x6a63}},
+    {0x08d1b858UL, {0x2f86,0x2f96,0x2fc6,0x2fe6,0xffcb,0x4f22,0xc726,0xdc26,0x3c0c,0x7ffc,0x6ef3,0x6843,0x6953,0x64e3,0xd023,0xd124}},
+    {0x08d16edcUL, {0x2fc6,0x2fe6,0x4f22,0xc70c,0xdc0b,0x3c0c,0x7ff8,0x6ef3,0x2e51,0xe100,0x1e11,0x743c,0x65e3,0x66e3,0xd107,0x0103}},
+    {0x08d1707cUL, {0x2f86,0x2f96,0x2fc6,0x2fe6,0x4f22,0xc71c,0xdc1b,0x3c0c,0x7ffc,0x6ef3,0x6843,0x2e51,0xd119,0x0103,0x6963,0x2008}},
+    {0x08d1711cUL, {0x2f86,0x2fc6,0x2fe6,0x4f22,0xc714,0xdc14,0x3c0c,0x7ffc,0x6ef3,0x6843,0xd112,0x0103,0x2e51,0x2008,0x8f0b,0x6483}},
+    {0x08d094d0UL, {0x2f86,0x2f96,0x2fa6,0x2fb6,0x2fc6,0x2fd6,0x2fe6,0xffcb,0x4f22,0xc771,0xdc70,0x3c0c,0x7fe4,0x6ef3,0x6a43,0x6953}},
+    {0x08d08484UL, {0x2f86,0x2f96,0x2fa6,0x2fb6,0x2fc6,0x2fe6,0x4f22,0xc721,0xdc20,0x3c0c,0x6ef3,0x6843,0x6b53,0x6a63,0xd11e,0x0103}},
+    {0x082ac334UL, {0x2f86,0x2fc6,0x2fe6,0x4f22,0xc70b,0xdc0b,0x3c0c,0x7ffc,0x6ef3,0x6863,0xd109,0x0103,0x66e3,0x2008,0x8d03,0xe100}},
+    {0x08d6dbacUL, {0x2f86,0x2f96,0x2fa6,0x2fc6,0x2fe6,0xffcb,0x4f22,0xc71b,0xdc1a,0x3c0c,0x7ff8,0x6ef3,0x6a43,0x64e3,0xd118,0x65c3}},
+    {0x08d22880UL, {0x2f86,0x2f96,0x2fa6,0x2fc6,0x2fe6,0xffcb,0x4f22,0xc738,0xdc37,0x3c0c,0x7ffc,0x6ef3,0x6943,0x455a,0xfc0d,0x6a63}},
+    {0x08d0a8bcUL, {0x2f86,0x2f96,0x2fa6,0x2fb6,0x2fc6,0x2fd6,0x2fe6,0xffcb,0x4f22,0xc775,0xdc74,0x3c0c,0x7ff0,0x6ef3,0x6b43,0x6d53}},
+};
+static CdState g_cd;
+static int g_cd_sends = 0;                       /* messages sent */
+static int g_cd_on = 0;                          /* 0 not looked yet, 1 on, -1 off until the HMI restarts */
+static int g_cd_road = -1;                       /* the car's road speed (cw_road_speed), read with the display object */
+static unsigned long g_cd_hud = 0;               /* the display object our receivers are in */
+/* A CSvcFunctionBase of ours: +0 vptr, +20 owner, +24 message being handled, +28 u16 function id. Its vtable does nothing
+ * except for the message slot (+24), whatever else BMW may call. */
+static unsigned long g_cd_vt[34];
+static unsigned long g_cd_fn[CD_FUNCTIONS + 1][40];    /* the last one only names the owner and function of what we send */
+static void cd_log_bytes(const char* head, unsigned fn, unsigned op, const unsigned char* p, unsigned len) {
+    static int lines = 0;
+    if (++lines > 120) return;
+    char b[200]; unsigned n = cw_put(b, put_str(b, 0, head), " 0x", fn, 3);
+    n = cw_put(b, n, " op ", op, 1); n = cw_put(b, n, " len ", len, 2); n = put_str(b, n, ":");
+    for (unsigned i = 0; i < len && i < 40; ++i) n = cw_put(b, n, i & 1 ? "" : " ", p[i], 2);
+    b[n] = 0; clog(b);
+}
+/* Listening and sending at the two places where all ring messages pass, for block 0x82 only and only while the test runs:
+ *   out  CSvcPlatformHB, virtual function +64 (and +96, BMW's "busy, send again"), on the thread "Platform"
+ *   in   CSvcMultiNode, virtual function +16, on the HMI thread: "which object gets the messages of block X"
+ * The two objects get a copy of their function table with ours in it, and their own table back at the end. The notes are
+ * written by one thread each and read by cd_notes() on the HMI thread. */
+enum { CD_PLATFORM_VT = 0x0922a6dc, CD_PLATFORM_VT2 = 0x0922a748, CD_NODE_VT = 0x0922b674 };
+enum { CDN_OUT = 0, CDN_PLAIN, CDN_BUSY, CDN_IN, CDN_IN_UNKNOWN };
+struct CdNote { unsigned char kind, inst, op, flags, n, data[48]; unsigned short addr, fn; unsigned len; int result; };
+struct CdNotes { volatile unsigned put, got; CdNote a[32]; };
+static CdNotes g_cd_out, g_cd_in;
+static unsigned long g_cd_platform = 0, g_cd_node = 0;
+static unsigned long g_cd_platform_vt[27], g_cd_node_vt[20];
+static volatile unsigned long g_cd_plain = 0;    /* 1 << 31 | function << 16 | first two bytes: send this one unchanged */
+static volatile unsigned g_cd_elsewhere = 0;     /* arrivals on another thread than the HMI's: not touched, only counted */
+typedef int (*CdOut)(void*, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, const unsigned char*);
+static void cd_note(CdNotes* q, int kind, unsigned addr, unsigned inst, unsigned fn, unsigned op, unsigned flags,
+                    const unsigned char* data, unsigned len, int result) {
+    if (q->put - q->got >= 32U) return;
+    CdNote* c = &q->a[q->put & 31U];
+    c->kind = (unsigned char)kind; c->addr = (unsigned short)addr; c->inst = (unsigned char)inst; c->fn = (unsigned short)fn;
+    c->op = (unsigned char)op; c->flags = (unsigned char)flags; c->len = len; c->result = result;
+    c->n = (unsigned char)(data ? len < sizeof c->data ? len : sizeof c->data : 0);
+    for (unsigned i = 0; i < c->n; ++i) c->data[i] = data[i];
+    ++q->put;
+}
+/* As HmiMain's 0x08d094d0 builds it, but with subtype 1 in place of 0: BMW's own mark for "do not touch the payload". */
+static int cd_telegram(unsigned long platform, unsigned fb, unsigned inst, unsigned fn, unsigned op, unsigned len,
+                       const unsigned char* data, unsigned* flags) {
+    static unsigned char t[128];
+    unsigned long key = (unsigned long)fb << 16 | ((fn << 4) & 0xffffU) | (op & 15U), found = 0;
+    unsigned own = cw_u16(platform + 2288), total = len + 12;
+    if (total > sizeof t) return 0;
+    *flags = ((int (*)(void*, unsigned long*, unsigned long*))kCdCode[CDF_LISTED].at)((void*)(platform + 2708), &key, &found) == 0;
+    t[0] = (unsigned char)(total >> 8); t[1] = (unsigned char)total; t[2] = 2; t[3] = 1;
+    t[4] = (unsigned char)(own >> 8); t[5] = (unsigned char)own; t[6] = (unsigned char)fb; t[7] = (unsigned char)inst;
+    t[8] = (unsigned char)(fn >> 8); t[9] = (unsigned char)fn; t[10] = (unsigned char)op; t[11] = (unsigned char)*flags;
+    for (unsigned i = 0; i < len; ++i) t[12 + i] = data[i];
+    return ((int (*)(void*, void*, unsigned))kCdCode[CDF_TELEGRAM].at)((void*)(platform + 2320), t, total);
+}
+static void dir_tick(long now);                  /* cluster_dirs.h, below the track list */
+static volatile int g_cr_on = 0;                 /* the recorder below takes what passes the taps */
+static void cr_out(unsigned to, unsigned fb, unsigned inst, unsigned fn, unsigned op, unsigned len, const unsigned char* data);
+static void cr_in(unsigned addr, unsigned fb, unsigned inst);
+/* What our tap passes messages on to: BMW's own entry, or the cluster arrows' gate (cpl_hud_gate, which then hands all but
+ * its drawing commands to BMW's entry), whichever was in the table when the tap went in. */
+extern "C" int cpl_hud_gate(void*, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, const unsigned char*);
+static unsigned long g_cd_out_next = 0;
+static int cd_tap_out(void* self, unsigned from, unsigned to, unsigned fb, unsigned inst, unsigned fn, unsigned op, unsigned len,
+                      const unsigned char* data) {
+    fb &= 255; inst &= 255; fn &= 0xffff; op &= 255;
+    if (g_cr_on) cr_out(to & 0xffff, fb, inst, fn, op, len, data);
+    if (fb != 0x82) return ((CdOut)g_cd_out_next)(self, from, to, fb, inst, fn, op, len, data);
+    unsigned long want = g_cd_plain; unsigned flags = 0; int r;
+    if (want && data && len >= 2 && op == (unsigned)CD_OP && want == (1UL << 31 | (unsigned long)fn << 16 | data[0] << 8 | data[1])) {
+        g_cd_plain = 0;
+        r = cd_telegram((unsigned long)self, fb, inst, fn, op, len, data, &flags);
+        cd_note(&g_cd_out, CDN_PLAIN, to, inst, fn, op, flags, data, len, r);
+        return 1;                                 /* 0 would only make BMW log an error */
+    }
+    r = ((CdOut)g_cd_out_next)(self, from, to, fb, inst, fn, op, len, data);
+    cd_note(&g_cd_out, CDN_OUT, to, inst, fn, op, 0, data, len, r);
+    return r;
+}
+static int cd_tap_busy(void* self, unsigned from, unsigned to, unsigned fb, unsigned inst, unsigned fn, unsigned op, unsigned len,
+                       const unsigned char* data) {
+    if ((fb & 255) == 0x82) cd_note(&g_cd_out, CDN_BUSY, to, inst, fn, op, 0, data, len, 0);
+    return ((CdOut)kCdCode[CDF_RESEND].at)(self, from, to, fb, inst, fn, op, len, data);
+}
+static void* cd_tap_in(void* node, unsigned fb, unsigned inst, unsigned addr) {
+    if (g_cr_on) cr_in(addr & 0xffff, fb & 255, inst & 255);
+    if ((fb & 255) == 0x82 && pthread_self() != g_iba_tid) ++g_cd_elsewhere;
+    else if ((fb & 255) == 0x82) {
+        /* The message itself is not handed over; it is a local variable of the caller (0x08d22d0c), so a little further up
+         * the stack. Only read: u16 address, +4 block, +5 instance, +6 function, +8 type, +16 data, +24 length. */
+        unsigned long at = ((unsigned long)__builtin_frame_address(0) + 3) & ~3UL; unsigned i;
+        for (i = 0; i < 64; ++i, at += 4)
+            if (cw_u8(at + 4) == 0x82 && cw_u8(at + 5) == (inst & 255) && cw_u16(at) == (addr & 0xffff) &&
+                cw_u8(at + 8) >= 9 && cw_u8(at + 8) <= 15 && cw_u32(at + 24) < 4096) break;
+        if (i < 64) {
+            unsigned long data = cw_u32(at + 16);
+            cd_note(&g_cd_in, CDN_IN, addr, inst, cw_u16(at + 6), cw_u8(at + 8), 0,
+                    data >= 0x10000UL && data < 0x7c000000UL ? (const unsigned char*)data : 0, (unsigned)cw_u32(at + 24), 0);
+        }
+        else cd_note(&g_cd_in, CDN_IN_UNKNOWN, addr, inst, 0, 0, 0, 0, 0, 0);
+    }
+    return ((void* (*)(void*, unsigned, unsigned, unsigned))kCdCode[CDF_PROXY].at)(node, fb, inst, addr);
+}
+/* Our tables in (1) or BMW's back (0). 0 = something is not as known, nothing was changed. */
+static int cd_taps(int on, unsigned long node) {
+    unsigned i;
+    if (!on) {
+        if (g_cd_platform && cw_u32(g_cd_platform) == (unsigned long)(g_cd_platform_vt + 2)) *(volatile unsigned long*)g_cd_platform = CD_PLATFORM_VT;
+        if (g_cd_node && cw_u32(g_cd_node) == (unsigned long)(g_cd_node_vt + 2)) *(volatile unsigned long*)g_cd_node = CD_NODE_VT;
+        g_cd_platform = g_cd_node = 0; g_cd_plain = 0; return 1;
+    }
+    unsigned long platform = 0;
+    for (int tid = 1; tid <= 255 && !platform; ++tid) {        /* HmiMain's own list: thread number -> its object */
+        unsigned long o = (unsigned long)((void* (*)(int))kCdCode[CDF_THREAD].at)(tid);
+        if (o && cw_ptr_ok(o) && cw_u32(o) == CD_PLATFORM_VT2) platform = o - 4;
+    }
+    if (!platform || cw_u32(platform) != CD_PLATFORM_VT || !cw_ptr_ok(node) || cw_u32(node) != CD_NODE_VT ||
+        (cw_u32(CD_PLATFORM_VT + 64) != kCdCode[CDF_OUT].at && cw_u32(CD_PLATFORM_VT + 64) != (unsigned long)&cpl_hud_gate) ||
+        cw_u32(CD_PLATFORM_VT + 96) != kCdCode[CDF_RESEND].at ||
+        cw_u32(CD_NODE_VT + 16) != kCdCode[CDF_PROXY].at) { clog("CLUSTER draw: the message objects are not as known"); return 0; }
+    g_cd_out_next = cw_u32(CD_PLATFORM_VT + 64);
+    if (g_cd_out_next != kCdCode[CDF_OUT].at) clog("CLUSTER rec: the cluster arrows' gate is in: passed on through it");
+    for (i = 0; i < 27; ++i) g_cd_platform_vt[i] = cw_u32(CD_PLATFORM_VT - 8 + 4 * i);
+    for (i = 0; i < 20; ++i) g_cd_node_vt[i] = cw_u32(CD_NODE_VT - 8 + 4 * i);
+    g_cd_platform_vt[2 + 16] = (unsigned long)cd_tap_out; g_cd_platform_vt[2 + 24] = (unsigned long)cd_tap_busy;
+    g_cd_node_vt[2 + 4] = (unsigned long)cd_tap_in;
+    g_cd_out.got = g_cd_out.put; g_cd_in.got = g_cd_in.put; g_cd_plain = 0;
+    g_cd_platform = platform; g_cd_node = node;
+    *(volatile unsigned long*)platform = (unsigned long)(g_cd_platform_vt + 2);
+    *(volatile unsigned long*)node = (unsigned long)(g_cd_node_vt + 2);
+    return 1;
+}
+static int cd_nothing(void*) { return 0; }
+static int cd_receive(void*, void* msg) {        /* 1 = handled */
+    unsigned long m = (unsigned long)msg;
+    if (pthread_self() != g_iba_tid) { ++g_cd_elsewhere; return 1; }
+    unsigned fn = cw_u16(m + 6), op = cw_u8(m + 8); unsigned long data = cw_u32(m + 16), len = cw_u32(m + 24);
+    if (!data || len > 4096) len = 0;
+    cd_log_bytes("CLUSTER draw: got ", fn, op, (const unsigned char*)data, (unsigned)len);
+    cd_answer(&g_cd, fn, op, (const unsigned char*)data, (unsigned)len);
+    return 1;
+}
+static void cd_notes(CdNotes* q) {
+    static const char* const what[] = {"ring out, normal   ", "ring out, unchanged", "ring says busy     ", "ring in            ", "ring in, unreadable"};
+    static int lines = 0;
+    while (q->got != q->put) {
+        CdNote c = q->a[q->got & 31U]; ++q->got;
+        if (c.kind == CDN_IN && (c.fn == CD_FN_SET || c.fn == CD_FN_LIST)) cd_answer(&g_cd, c.fn, c.op, 0, 0);    /* these go to receivers of BMW */
+        if (++lines > 150) continue;
+        char b[320]; unsigned n = cw_put(b, put_str(b, put_str(b, 0, "CLUSTER draw: "), what[c.kind]), " 0x", c.fn, 3);
+        n = cw_put(b, n, " op ", c.op, 1); n = cw_put(b, n, " addr 0x", c.addr, 4); n = cw_put(b, n, " inst ", c.inst, 2);
+        n = cw_put(b, n, " len ", c.len, 2);
+        if (c.kind <= CDN_PLAIN) { n = cw_put(b, n, " flags ", c.flags, 1); n = put_str(b, n, " result "); n = put_int(b, n, c.result); }
+        if (c.n) n = put_str(b, n, ":");
+        for (unsigned i = 0; i < c.n; ++i) n = cw_put(b, n, i & 1 ? "" : " ", c.data[i], 2);
+        b[n] = 0; clog(b);
+    }
+}
+/* The display object now; *linked = connected. 0 = none. Read afresh every time, nothing is kept. */
+static unsigned long cd_object(int* linked) {
+    CwResult r; *linked = 0; g_cd_road = -1;
+    if (g_cw_state != 1 || cw_read((unsigned long)g_iba_cm, &g_cw_v, &r) != CW_OK) return 0;
+    g_cd_road = cw_road_speed(&g_cw_v, &r);
+    if (r.hud.found != CW_OBJ_FOUND) return 0;
+    *linked = r.hud.state == 2 && cw_u32(r.hud.ptr + 52) == cw_u32((unsigned long)g_iba_cm + 52);
+    return r.hud.ptr;
+}
+static int cd_hook(int on) {
+    typedef void* (*Find)(void*, unsigned); typedef void (*Add)(void*, unsigned, void*); typedef void (*Remove)(void*, unsigned);
+    Find find = (Find)kCdCode[CDF_FIND].at; int linked; unsigned long hud = cd_object(&linked); unsigned i;
+    if (!on) {
+        if (hud && hud == g_cd_hud)
+            for (i = 0; i < CD_FUNCTIONS; ++i)
+                if (find((void*)hud, cd_functions[i]) == (void*)g_cd_fn[i]) ((Remove)kCdCode[CDF_REMOVE].at)((void*)hud, cd_functions[i]);
+        g_cd_hud = 0; cd_taps(0, 0); return 1;
+    }
+    if (!linked) return 0;
+    /* One arrow per stick: the switch goes first, so that a crash cannot repeat at every start. */
+    if (unlink(CPL_CLUSTER_DRAW) != 0) { clog("CLUSTER draw: the switch file cannot be removed"); return 0; }
+    for (i = 0; i < CD_FUNCTIONS; ++i) if (find((void*)hud, cd_functions[i])) return 0;      /* somebody has one already */
+    if (!cd_taps(1, cw_u32(hud + 52))) return 0;
+    g_cd_vt[1] = cw_u32(g_cw_v.hud - 4);         /* a valid type info, should BMW ask for it */
+    for (i = 2; i < 34; ++i) g_cd_vt[i] = (unsigned long)cd_nothing;
+    g_cd_vt[2 + 6] = (unsigned long)cd_receive;
+    for (i = 0; i <= CD_FUNCTIONS; ++i) {
+        unsigned long* f = g_cd_fn[i];
+        f[0] = (unsigned long)(g_cd_vt + 2); f[5] = hud;
+        if (i < CD_FUNCTIONS) { *(unsigned short*)(f + 7) = cd_functions[i]; ((Add)kCdCode[CDF_ADD].at)((void*)hud, cd_functions[i], f); }
+    }
+    g_cd_hud = hud; return 1;
+}
+static void cd_say(const char* what, int value);
+static int cd_send(unsigned fn, unsigned op, int unchanged, const unsigned char* data, unsigned len) {
+    typedef void (*Ctor)(void*, int); typedef void (*Dtor)(void*); typedef int (*Write)(void*, const void*, unsigned, unsigned*);
+    typedef int (*Header)(void*, void*, unsigned); typedef int (*Send)(void*, void*);
+    unsigned long msg[32]; unsigned long* prop = g_cd_fn[CD_FUNCTIONS]; int linked, ok;
+    unsigned long hud = cd_object(&linked);
+    if (!linked || hud != g_cd_hud || cw_u32(hud + 88) != 2) return 0;
+    *(unsigned short*)(prop + 7) = (unsigned short)fn;
+    ((Ctor)kCdCode[CDF_CTOR].at)(msg, -1);
+    ok = ((Header)kCdCode[CDF_HEADER].at)(prop, msg, op) && (!len || ((Write)kCdCode[CDF_WRITE].at)(msg + 3, data, len, 0));
+    if (ok && g_cd_plain) { cd_say("the unchanged message before was never sent", -1); ok = 0; }
+    if (ok) {
+        ++g_cd_sends; cd_log_bytes(unchanged ? "CLUSTER draw: send unchanged" : "CLUSTER draw: send normal   ", fn, op, data, len);
+        g_cd_plain = unchanged ? 1UL << 31 | (unsigned long)fn << 16 | data[0] << 8 | data[1] : 0;
+        ((Send)kCdCode[CDF_SEND].at)(prop, msg);
+    }
+    ((Dtor)kCdCode[CDF_DTOR].at)(msg);
+    return ok;
+}
+static void cd_say(const char* what, int value) {
+    char b[160]; unsigned n = put_str(b, put_str(b, 0, "CLUSTER draw: "), what);
+    if (value >= 0) { n = put_str(b, n, " "); n = put_int(b, n, value); }
+    b[n] = 0; clog(b);
+}
+static int cd_standing();                        /* below, with the position data */
+static int cluster_draw_busy() { return g_cd_on == 1 && g_cd.st != CD_WAIT && g_cd.st != CD_DONE; }
+static void cluster_draw(long now) {
+    static const CdEnv env = {cd_hook, cd_send, cd_say};
+    static long last = 0;
+    if (g_cd_on < 0 || g_cw_state != 1 || pthread_self() != g_iba_tid) return;
+    if (last && (unsigned long)(now - last) < 200UL) return;
+    last = now ? now : 1;
+    if (!g_cd_on) {
+        if (!file_exists(CPL_CLUSTER_DRAW)) { g_cd_on = -1; return; }
+        for (unsigned f = 0; f < CDF_N; ++f) for (unsigned i = 0; i < 16; ++i)
+            if (((const unsigned short*)kCdCode[f].at)[i] != kCdCode[f].sig[i]) { cd_say("off: HmiMain is not the known one", (int)f); g_cd_on = -1; return; }
+        g_cd_on = 1; cd_say("one test arrow is asked for", -1);
+    }
+    int linked; unsigned long hud = cd_object(&linked);
+    if (g_cd_hud && hud != g_cd_hud) linked = 0;
+    cd_notes(&g_cd_out); cd_notes(&g_cd_in);
+    cd_tick(&g_cd, &env, now, linked, cd_standing());
+    if (g_cd.st != CD_DONE) return;
+    cd_notes(&g_cd_out); cd_notes(&g_cd_in); g_cd_on = -1;
+    if (g_cd_elsewhere) cd_say("messages that came in on another thread:", (int)g_cd_elsewhere);
+    if (!g_cd_sends && touch(CPL_CLUSTER_DRAW, 1)) cd_say("nothing was sent: it is tried again after the next start", -1);
+}
+/* The plugin goes away: our receivers must not stay behind. Nothing is sent. */
+static void cluster_draw_leave() {
+    if (g_cd_hud && pthread_self() == g_iba_tid) cd_hook(0);
+    if (g_cd_on == 1) g_cd_on = -1;
+}
+/* ======================= instrument cluster: recorder (listens only) ======================= */
+/* With clusterrec.on: the same two taps as the test arrow, but nothing is sent, nothing is changed in what passes, and no
+ * receiver is added. Written down: every message to or from the ring addresses of the cluster and the head-up display, in
+ * full (up to 48 bytes); everything else HmiMain sends, as counts per address, block, function and type, once a minute.
+ * Ends after CR_LINES lines or CR_MS, and when the plugin goes; then BMW's tables are put back. */
+enum { CR_ADDR_A = 0x0102, CR_ADDR_B = 0x0103, CR_Q = 256, CR_COUNTS = 128, CR_LINES = 3000, CR_MS = 45 * 60 * 1000 };
+struct CrNote { unsigned short addr, fn; unsigned char fb, inst, op, n; unsigned len; unsigned char data[48]; };
+struct CrQueue { volatile unsigned put, got, lost; CrNote a[CR_Q]; };
+struct CrCount { unsigned long key; volatile unsigned n, told; };   /* key: address << 32 would not fit: addr<<16|fb<<8|op, fn apart */
+static CrQueue g_cr_outq, g_cr_inq;
+static CrCount g_cr_count[CR_COUNTS]; static unsigned short g_cr_count_fn[CR_COUNTS];
+static volatile unsigned g_cr_count_n = 0, g_cr_count_full = 0;
+static int g_cr_state = 0;                       /* 0 not looked yet, 1 recording, -1 off until the HMI restarts */
+static int g_cr_live = 0;                        /* livedata.on: only block 0x05, summed (live_data.h) */
+static void live_in(const CrNote* c);             /* below, after dark mode */
+static void live_summary();
+static long g_cr_since = 0, g_cr_summary = 0; static int g_cr_lines = 0;
+static int cr_ours(unsigned a) { return a == CR_ADDR_A || a == CR_ADDR_B; }
+static void cr_put(CrQueue* q, unsigned addr, unsigned fb, unsigned inst, unsigned fn, unsigned op, unsigned len,
+                   const unsigned char* data) {
+    if (q->put - q->got >= (unsigned)CR_Q) { ++q->lost; return; }
+    CrNote* c = &q->a[q->put % CR_Q];
+    c->addr = (unsigned short)addr; c->fb = (unsigned char)fb; c->inst = (unsigned char)inst; c->fn = (unsigned short)fn;
+    c->op = (unsigned char)op; c->len = len; c->n = (unsigned char)(data ? len < sizeof c->data ? len : sizeof c->data : 0);
+    for (unsigned i = 0; i < c->n; ++i) c->data[i] = data[i];
+    ++q->put;
+}
+/* Platform thread: one writer for the out queue and the counts. */
+static void cr_out(unsigned to, unsigned fb, unsigned inst, unsigned fn, unsigned op, unsigned len, const unsigned char* data) {
+    if (g_cr_live) return;                         /* live data: what comes in only */
+    if (cr_ours(to)) { cr_put(&g_cr_outq, to, fb, inst, fn, op, len, data && cw_ptr_ok((unsigned long)data & ~3UL) ? data : 0); return; }
+    unsigned long key = (unsigned long)to << 16 | fb << 8 | (op & 255); unsigned i, n = g_cr_count_n;
+    for (i = 0; i < n; ++i) if (g_cr_count[i].key == key && g_cr_count_fn[i] == fn) { ++g_cr_count[i].n; return; }
+    if (n >= (unsigned)CR_COUNTS) { ++g_cr_count_full; return; }
+    g_cr_count[n].key = key; g_cr_count_fn[n] = (unsigned short)fn; g_cr_count[n].told = 0; g_cr_count[n].n = 1;
+    g_cr_count_n = n + 1;
+}
+/* HMI thread: one writer for the in queue. Same reading of the caller's message as cd_tap_in, for any block. */
+static void cr_in(unsigned addr, unsigned fb, unsigned inst) {
+    if ((g_cr_live ? fb != 0x05 : !cr_ours(addr)) || pthread_self() != g_iba_tid) return;
+    unsigned long at = ((unsigned long)__builtin_frame_address(0) + 3) & ~3UL; unsigned i;
+    for (i = 0; i < 96; ++i, at += 4)
+        if (cw_u8(at + 4) == fb && cw_u8(at + 5) == inst && cw_u16(at) == addr && cw_u8(at + 8) <= 15 && cw_u32(at + 24) < 4096) break;
+    if (i == 96) { cr_put(&g_cr_inq, addr, fb, inst, 0xffff, 0, 0, 0); return; }
+    unsigned long data = cw_u32(at + 16);
+    cr_put(&g_cr_inq, addr, fb, inst, cw_u16(at + 6), cw_u8(at + 8), (unsigned)cw_u32(at + 24),
+           data >= 0x10000UL && data < 0x7c000000UL ? (const unsigned char*)data : 0);
+}
+static void cr_line(const char* b) { if (g_cr_lines < CR_LINES) { ++g_cr_lines; clog(b); } }
+/* The same message again and again is written once; how often it came follows when another one comes, and at least once a
+ * minute (flush). */
+static void cr_drain(CrQueue* q, const char* what, int flush) {
+    static CrNote last[2]; static unsigned again[2]; static int have[2];
+    int k = q == &g_cr_inq;
+    for (;;) {
+        int end = q->got == q->put; CrNote c;
+        if (!end) { c = q->a[q->got % CR_Q]; ++q->got; }
+        if (!end && g_cr_live) { live_in(&c); continue; }
+        int same = !end && have[k] && c.addr == last[k].addr && c.fb == last[k].fb && c.inst == last[k].inst && c.fn == last[k].fn &&
+                   c.op == last[k].op && c.len == last[k].len && c.n == last[k].n;
+        for (unsigned i = 0; same && i < c.n; ++i) same = c.data[i] == last[k].data[i];
+        if (same) { ++again[k]; continue; }
+        char b[300]; unsigned n;
+        if (again[k] && (!end || flush)) { n = put_str(b, 0, "CLUSTER rec:   the same "); n = put_int(b, n, (int)again[k]); n = put_str(b, n, " times more"); b[n] = 0; cr_line(b); again[k] = 0; }
+        if (end) return;
+        last[k] = c; have[k] = 1;
+        n = put_str(b, put_str(b, 0, "CLUSTER rec: "), what);
+        n = cw_put(b, n, " 0x", c.addr, 4); n = cw_put(b, n, " block 0x", c.fb, 2); n = cw_put(b, n, " inst ", c.inst, 2);
+        if (c.fn == 0xffff) n = put_str(b, n, " (message not readable)");
+        else { n = cw_put(b, n, " fn 0x", c.fn, 3); n = cw_put(b, n, " op ", c.op, 1); n = cw_put(b, n, " len ", c.len, 2); }
+        if (c.n) n = put_str(b, n, ":");
+        for (unsigned i = 0; i < c.n; ++i) n = cw_put(b, n, i & 1 ? "" : " ", c.data[i], 2);
+        if (c.len > c.n) n = put_str(b, n, " ...");
+        b[n] = 0; cr_line(b);
+    }
+}
+static void cr_counts() {
+    unsigned n = g_cr_count_n; char b[160]; unsigned k;
+    for (unsigned i = 0; i < n; ++i) {
+        unsigned c = g_cr_count[i].n; if (c == g_cr_count[i].told) continue;
+        g_cr_count[i].told = c; unsigned long key = g_cr_count[i].key;
+        k = cw_put(b, put_str(b, 0, "CLUSTER rec: count, to 0x"), "", (unsigned)(key >> 16) & 0xffff, 4);
+        k = cw_put(b, k, " block 0x", (unsigned)(key >> 8) & 255, 2); k = cw_put(b, k, " fn 0x", g_cr_count_fn[i], 3);
+        k = cw_put(b, k, " op ", (unsigned)key & 255, 1); k = put_str(b, k, ": "); k = put_int(b, k, (int)c); b[k] = 0; cr_line(b);
+    }
+    if (g_cr_count_full) { clog_val("CLUSTER rec: messages not counted (table full)", (int)g_cr_count_full); g_cr_count_full = 0; }
+    unsigned lost = g_cr_outq.lost + g_cr_inq.lost;
+    if (lost) { clog_val("CLUSTER rec: messages lost (queue full)", (int)lost); g_cr_outq.lost = g_cr_inq.lost = 0; }
+}
+static void cluster_rec_stop(const char* why) {
+    if (g_cr_state != 1) return;
+    g_cr_on = 0;
+    if (!g_cd_hud) cd_taps(0, 0);
+    cr_drain(&g_cr_outq, "out to", 1); cr_drain(&g_cr_inq, "in from", 1);
+    if (g_cr_live) live_summary(); else cr_counts();
+    g_cr_state = -1; clog("CLUSTER rec: ended"); clog(why);
+}
+/* HMI thread, every tick. Starts once cluster_watch is on and the test arrow (if any) is over. */
+static void cluster_rec(long now) {
+    if (g_cr_state < 0 || g_cw_state != 1 || pthread_self() != g_iba_tid) return;
+    if (!g_cr_state) {
+        if (g_cd_on == 1 || g_cd_on == 0) return;   /* the test arrow first: it puts the taps back when it ends */
+        g_cr_live = !file_exists(CPL_CLUSTER_REC) && file_exists(CPL_LIVE_DATA);
+        if (!file_exists(CPL_CLUSTER_REC) && !g_cr_live) { g_cr_state = -1; return; }
+        static const unsigned need[] = {CDF_OUT, CDF_RESEND, CDF_PROXY, CDF_THREAD};
+        for (unsigned f = 0; f < sizeof need / sizeof need[0]; ++f) for (unsigned i = 0; i < 16; ++i)
+            if (((const unsigned short*)kCdCode[need[f]].at)[i] != kCdCode[need[f]].sig[i]) { clog_val("CLUSTER rec: off, HmiMain is not the known one", (int)need[f]); g_cr_state = -1; return; }
+        int linked; unsigned long hud = cd_object(&linked);
+        if (!hud || !linked) return;                 /* again at the next tick */
+        g_cr_outq.got = g_cr_outq.put; g_cr_inq.got = g_cr_inq.put; g_cr_outq.lost = g_cr_inq.lost = 0;
+        if (!cd_taps(1, cw_u32(hud + 52))) { g_cr_state = -1; return; }
+        g_cr_on = 1; g_cr_state = 1; g_cr_since = g_cr_summary = now;
+        clog(g_cr_live ? "LIVE: listening to what the car's vehicle block (0x05) sends" : "CLUSTER rec: listening to what goes to and comes from 0x0102 and 0x0103 (nothing is sent)");
+        return;
+    }
+    int minute = (unsigned long)(now - g_cr_summary) >= 60000UL;
+    cr_drain(&g_cr_outq, "out to", minute); cr_drain(&g_cr_inq, "in from", minute);
+    if (minute) { g_cr_summary = now; if (g_cr_live) live_summary(); else cr_counts(); }
+    if (g_cr_lines >= CR_LINES) cluster_rec_stop("CLUSTER rec: the log has enough");
+    else if ((unsigned long)(now - g_cr_since) >= (unsigned long)CR_MS) cluster_rec_stop("CLUSTER rec: 45 minutes are up");
+}
 /* ======================= background audio ======================= */
 /* MENU (any focus loss) hides only the picture (HMI list and menu layer back) while 0x80 is ours and listed: the RGB
  * route, 0x80 and cicaalive stay, and the sound goes on, until another audio source is picked (0x80 gone from the
@@ -1977,6 +2542,69 @@ static int ent_lost(long now) {
     if (ent_other_listed() == 1) ++g_ent_other; else g_ent_other = 0;
     return g_ent_other >= 2 || (unsigned long)(now - g_ent_gone_ms) > 3000UL;
 }
+/* A CIC that is about to sleep and woken again within seconds calls its shutdown off. 0x80 then stays in the connection
+ * table (0x080/1 with mute 0x12 listed, a little later 0x080/0), but the head unit has dropped AUX as its source: the
+ * picture comes back, the sound does not, and Connect only shows the running display again. Seen here, 0x80 is released
+ * once the table has been quiet for CPL_RENEW_MS (the CIC's entertainment side is up again) and the picture is up; its
+ * request goes through voice_tick's "0x80 again" step, with its retries. */
+enum { CPL_RENEW_MS = 6000, CPL_RENEW_REL_MS = 5000 };
+enum { R_IDLE = 0, R_SEEN, R_REL };
+static struct { int st; long at; } g_renew;      /* .bss: zero = R_IDLE */
+static int mute_listed() { static const unsigned short kMute[] = {HSCT_CONN_MUTE}; return hsct_has(kMute, 1, 0); }
+static int ent_state(unsigned* state) { static const unsigned short kMine[] = {CONN_ENT}; return hsct_has(kMine, 1, 0, state); }
+/* The volume knob's mute (connection 0x12 listed beside CarPlay's 0x80): the phone pauses, as newer BMWs do, and plays
+ * again when the mute ends, if it was this that paused it. Not during a call. A CIC going to sleep looks the same; a pause
+ * then does no harm. HMI thread (the table's listener). */
+static int g_mute_paused = 0;
+static int tel_call_state();
+static void mute_pause_seen() {
+    unsigned state = 0;
+    int ent = ent_state(&state), muted = ent && mute_listed();
+    if (!g_cp_input || !g_cp_busy || !g_cp_busy()) { g_mute_paused = 0; return; }
+    if (muted && !g_mute_paused && tel_call_state() == CPL_CALL_IDLE) {
+        if (g_cp_input(CICPLAY_IN_BUTTON, AP_BUTTON_PAUSE, 1) == 0) g_cp_input(CICPLAY_IN_BUTTON, AP_BUTTON_PAUSE, 0);
+        g_mute_paused = 1; clog("mute: CarPlay paused");
+    } else if (!muted && g_mute_paused) {
+        g_mute_paused = 0;
+        if (!ent) { clog("mute over, but CarPlay is not the source any more: stays paused"); return; }
+        if (g_cp_input(CICPLAY_IN_BUTTON, AP_BUTTON_PLAY, 1) == 0) g_cp_input(CICPLAY_IN_BUTTON, AP_BUTTON_PLAY, 0);
+        clog("mute over: CarPlay plays again");
+    }
+}
+/* HMI thread, from the table's listener: the two states last too short for the tick. */
+static void ent_renew_seen() {
+    unsigned state = 0;
+    if (g_auto_player.phase != AUTO_PLAYING || g_renew.st == R_REL) return;
+    if (g_renew.st == R_IDLE && ent_state(&state) == 1 && state && mute_listed() == 1) {
+        g_renew.st = R_SEEN; clog("the CIC was about to sleep: 0x80 will be renewed");
+    }
+    if (g_renew.st == R_SEEN) g_renew.at = mono_ms();
+}
+static int ent_renew_ready() {
+    unsigned state = 1;
+    return g_iba.ready && !g_iba.stopping && !g_iba_suspended && !g_iba.pending() && media_held() && g_v.st == V_IDLE &&
+           !g_v.media_displaced && !g_v.begin_wait && !prompt_in_flight() && ent_state(&state) == 1 && !state &&
+           mute_listed() == 0;
+}
+/* HMI thread, before voice_tick. */
+static void ent_renew_tick(long now) {
+    if (g_auto_player.phase != AUTO_PLAYING) { g_renew.st = R_IDLE; return; }
+    unsigned long ms = (unsigned long)(now - g_renew.at);
+    if (g_renew.st == R_SEEN && !g_disp_hidden && ms > (unsigned long)CPL_RENEW_MS && ent_renew_ready()) {
+        typedef int (*Connection)(void*, unsigned short, unsigned short);
+        g_renew.st = R_IDLE;
+        if (!iba_before("release 0x80 to renew it")) return;
+        unsigned h = iba_handle();
+        int rc = ((Connection)iba_a(0x08b9d460UL))(iba_cm(0x760), (unsigned short)h, CONN_ENT);
+        clog_val("0x80 released to renew it, rc", rc);
+        if (rc) { g_renew.st = R_REL; g_renew.at = now; }
+    } else if (g_renew.st == R_REL) {
+        if (ent_listed() == 0) {
+            g_renew.st = R_IDLE;
+            g_v.media_displaced = 1; g_v.media_tries = 0; g_v.media_retry_at = now;   /* voice_tick asks for it */
+        } else if (ms > (unsigned long)CPL_RENEW_REL_MS) { g_renew.st = R_IDLE; clog("0x80 still listed after its release: left as it is"); }
+    }
+}
 static void bg_tick(void* app, NativeBackend& b, long now) {
     if (g_auto_player.phase == AUTO_STARTING && ent_listed() == 1) g_ent_seen = 1;
     if (g_auto_player.phase != AUTO_PLAYING) { g_show_pending = 0; return; }
@@ -2040,6 +2668,7 @@ static void handle_phone_request_ui(void* app, NativeBackend& b, long now) {
     }
 }
 static void auto_tick(void* app) {
+    g_tw_in = mono_ms(); TW("auto_tick: start");
     pthread_mutex_lock(g_auto_mtx);
     int command = g_auto_command; g_auto_command = 0; int abort = g_auto_abort;
     int jobs = g_hmi_jobs; g_hmi_jobs = 0;
@@ -2082,12 +2711,28 @@ static void auto_tick(void* app) {
             g_v.begin_wait = g_cp_polling && g_live_user && ent_clear(app, now);
             if (!g_v.begin_wait && g_cp_polling && g_live_user) display_begin(b, now);
         }
+        TW("handle_phone_request_ui");
         if (command != 4) handle_phone_request_ui(app, b, now);
+        TW("media_unanswered");
         media_unanswered(now);
+        TW("g_auto_player.tick");
         g_auto_player.tick(b, now);
+        TW("ent_renew_tick");
+        ent_renew_tick(now);
+        TW("voice_tick");
         voice_tick(app, now);
+        TW("prompt_tick");
         prompt_tick(app, now);
+        TW("bg_tick");
         bg_tick(app, b, now);
+        TW("cluster_watch");
+        cluster_watch(now);
+        TW("dark_tick");
+        dark_tick(now);
+        TW("ki_tick");
+        ki_tick(now);
+        TW("hud_tick");
+        hud_tick(now);
     }
     {   /* player ended: tell the poll thread */
         static int s_prev = AUTO_IDLE;
@@ -2105,18 +2750,30 @@ static void auto_tick(void* app) {
     if (g_rgb_active && !g_auto_player.active()) { rgb_end("RGB: player ended -> enable 0"); rgb_hide(); }
     /* During a close the route is not polled: the unregister (a poll) comes last, after
        cicaalive ended and 0x80 is released. */
+    TW("cam_tick");
     cam_tick();   /* once per tick, before anything of ours is shown; also while closing */
     if (g_auto_player.phase == AUTO_STOPPING) g_rgb_pending_ms = mono_ms();
     else {
+        TW("rgb_tick");
         const char* why = rgb_tick();
         if (why) { clog("RGB: display stopped, no picture:"); clog(why); g_auto_player.fail(b, why, mono_ms()); }
     }
+    TW("menu_hold");
     if (!g_cam) menu_hold(mono_ms());
-    int voice = !abort && (voice_needs_tick() || prompt_needs_tick());
+    TW("cluster_draw");
+    cluster_draw(mono_ms());   /* goes on after CarPlay's picture ended, to take the arrow away again */
+    TW("cluster_rec");
+    cluster_rec(mono_ms());
+    TW("live_tick");
+    live_tick(mono_ms());
+    TW("dir_tick");
+    dir_tick(mono_ms());
+    int voice = !abort && (voice_needs_tick() || prompt_needs_tick() || hud_needs_tick());
     pthread_mutex_lock(g_auto_mtx);
-    g_auto_need_tick = !g_auto_abort && (g_auto_player.active() || voice || g_v.begin_wait || g_rgb_pending);
+    g_auto_need_tick = !g_auto_abort && (g_auto_player.active() || voice || g_v.begin_wait || g_rgb_pending || cluster_draw_busy() || g_cr_state == 1);
     g_auto_phase_seen = g_auto_player.phase;
     pthread_mutex_unlock(g_auto_mtx);
+    g_tw_end = mono_ms(); g_tw_in = 0;
 }
 /* A job of ours not run for 15 s: give up (status text, the late job closes: auto_tick), except while the player was
  * playing at the last tick. While playing, nothing waits on the tick: the route, cicaalive and the audio run without
@@ -2188,6 +2845,7 @@ static int hmi_post(int job) {
 }
 static void auto_runtime_init() {
     if (!g_auto_ready) g_auto_ready = pthread_mutex_init(g_auto_mtx, 0) == 0;
+    if (!g_hold_ready) g_hold_ready = pthread_mutex_init(g_hold_mtx, 0) == 0;
     if (!g_iba_queue_ready) g_iba_queue_ready = pthread_mutex_init(g_iba_queue_mtx, 0) == 0;
     if (!g_auto_ready || !g_iba_queue_ready) return;
     pthread_mutex_lock(g_iba_queue_mtx); ++g_iba_epoch; if (!g_iba_epoch) ++g_iba_epoch; pthread_mutex_unlock(g_iba_queue_mtx);
@@ -2215,6 +2873,11 @@ static volatile int g_usb_again = 0;
 static volatile int g_usb_agains = 0;     /* such reconnects since the CIC started */
 static volatile long g_usb_again_ms = 0;
 static volatile int g_bye = 0;            /* Disconnect pressed since the last Connect */
+/* The wireless adapter was pulled out in a session (not Disconnect): once it is back within CPL_DONGLE_AGAIN_MS, connect
+ * again by itself, whatever Auto-open says. 1 armed, 2 seen gone. */
+enum { CPL_DONGLE_AGAIN_MS = 600000 };
+static volatile int g_dongle_again = 0;
+static volatile long g_dongle_again_ms = 0;
 /* The automatic start did not happen (refused before a session began): not a failure. */
 static void ao_cancel(const char* why) {
     if (!g_ao_running) return;
@@ -2402,6 +3065,10 @@ static void* cp_poll_thread(void*) {
     status_show(app, rs[0] ? rs : snap(g_cp_status(), st, sizeof st));
     g_ao_last_end = mono_ms();
     g_ao_need_unplug = 1;
+    if (g_cp_dongle_lost && g_cp_dongle_lost() && !g_bye) {
+        g_dongle_again = 1; g_dongle_again_ms = g_ao_last_end;
+        clog("wireless adapter unplugged: CarPlay connects again when it is back (10 min)");
+    }
     if (g_cp_usb_hung && g_cp_usb_hung()) {
         clog_val("USB hung in this session; reconnects so far", g_usb_agains);
         if (g_session_shown && !g_bye && g_usb_agains < CPL_USB_AGAIN_MAX) { g_usb_again_ms = g_ao_last_end; g_usb_again = 1; }
@@ -2435,15 +3102,18 @@ static int do_connect(void* app, int automatic) {
         if (automatic) ao_cancel("auto-open: previous video still closing");
         return 0;
     }
-    if (auto_busy_control() && !automatic) {
+    if (auto_busy_control() && !automatic && auto_stopping()) {
         /* (an automatic Connect runs inside the worker's own tick, so the worker is busy then) */
         ui(app, MODEL_STATUS, CPL_MSG_CLOSING_WAIT);
+        clog("Connect: the last display is still being stopped");
         return 0;
     }
-    g_usb_again = 0; g_bye = 0;
+    if (auto_busy_control() && !automatic) clog("Connect: the worker runs (jobs only), the start goes to it");
+    g_usb_again = 0; g_bye = 0; g_dongle_again = 0;
     if (!load_lib(app)) { if (automatic) ao_cancel("auto-open: libcicplay not loaded"); return 0; }
     if (g_logs) mkdir(CPL_LOGDIR, 0755);
     clog_val("connect: native route exports found", rgb_lib());
+    g_song_list = 0;   /* release: the song list played the wrong song (test 20) */ clog_val("wheel: song list (0 BMW's three rows)", g_song_list);
     int rc = g_cp_start();
     if (rc != 0) {
         ui(app, MODEL_STATUS, rc == 1 ? CPL_MSG_ALREADY_RUNNING : CPL_MSG_START_ERROR);
@@ -2455,6 +3125,8 @@ static int do_connect(void* app, int automatic) {
     tui_keys_release("new connect");
     g_live_user = 1; g_focus_left = 0; g_session_shown = 0;
     g_cp_polling = 1;
+    static int watching = 0;
+    if (!watching) watching = spawn(&tick_watch_thread) == 0;
     if (spawn(&cp_poll_thread) != 0) {
         g_cp_polling = 0; ui(app, MODEL_STATUS, CPL_MSG_THREAD_ERROR);
         if (automatic) ao_cancel("auto-open: no poll thread");
@@ -2510,6 +3182,32 @@ struct PosRaw {
 };
 static GpsRaw g_gps_raw;
 static PosRaw g_pos_raw;
+static int cd_standing() {
+    enum { NONE = -32768 };
+    static int told[4] = {-2, 0, 0, 0}, lines = 0;
+    int road = g_cd_road, gps = NONE, pos = NONE, res; long now = mono_ms();
+    if (g_gps_mtx_ready) pthread_mutex_lock(g_gps_mtx);
+    if (g_gps_raw.valid && (g_gps_raw.fix == 3 || g_gps_raw.fix == 4) && (unsigned long)(now - g_gps_raw.at_ms) <= 5000UL) gps = g_gps_raw.spd;
+    if (g_pos_raw.valid) pos = g_pos_raw.spd;
+    if (g_gps_mtx_ready) pthread_mutex_unlock(g_gps_mtx);
+    /* GPS and position: 0.01 m/s. One source that sees movement is enough for "moving". */
+    if (road > 0 || (gps != NONE && (gps > 150 || gps < -150)) || (pos != NONE && (pos > 30 || pos < -30))) res = CD_MOVING;
+    else if (road == 0 || (gps != NONE && gps <= 50 && gps >= -50) || pos != NONE) res = CD_STANDING;
+    else res = CD_SPEED_UNKNOWN;
+    if ((res != told[0] || (road < 0) != (told[1] < 0) || (gps == NONE) != (told[2] == NONE) || (pos == NONE) != (told[3] == NONE)) && ++lines <= 40) {
+        char b[160]; unsigned n = put_str(b, 0, "CLUSTER draw: speed: road ");
+        if (road < 0) n = put_str(b, n, "-"); else n = put_int(b, n, road);
+        n = put_str(b, n, ", GPS "); if (gps == NONE) n = put_str(b, n, "-"); else n = put_int(b, n, gps);
+        n = put_str(b, n, ", position "); if (pos == NONE) n = put_str(b, n, "-"); else n = put_int(b, n, pos);
+        n = put_str(b, n, res == CD_STANDING ? " -> standing" : res == CD_MOVING ? " -> moving" : " -> not known"); b[n] = 0; clog(b);
+    }
+    told[0] = res; told[1] = road; told[2] = gps; told[3] = pos;
+    static long stood = 0;                       /* a gap of up to 10 s in the data does not count */
+    if (res == CD_STANDING) stood = now;
+    else if (res == CD_MOVING) stood = 0;
+    else if (stood && (unsigned long)(now - stood) < 10000UL) res = CD_STANDING;
+    return res;
+}
 static unsigned int g_gps_last_fix = ~0u;
 static int g_pos_logged = 0;
 /* Minimum raw satellite speed (1.5 m/s = 5.4 km/h) before raw GPS course is
@@ -2536,6 +3234,8 @@ static int raw_hdg_to_cdeg(unsigned char hdg_cw) {
     int cdeg = (int)(((unsigned int)hdg_cw * 36000u + 128u) >> 8);
     return cdeg >= 36000 ? 0 : cdeg;
 }
+static volatile int g_speed_cm_s = -1;            /* the car's speed from its GPS (gps_fill_loc), -1 none yet */
+static volatile long g_speed_ms = 0;
 static void gps_fill_loc(struct cpl_location* loc, int lat, int lon,
                          int pos_ok, short pos_spd, unsigned char pos_hdg,
                          int raw_ok, unsigned int fix, unsigned char hdop, short raw_spd, unsigned char raw_hdg,
@@ -2547,12 +3247,13 @@ static void gps_fill_loc(struct cpl_location* loc, int lat, int lon,
     if (pos_ok) {
         loc->speed_cm_s = pos_spd > 0 ? (int)pos_spd : 0;
         loc->flags |= CPL_LOC_HAS_SPEED;
+        g_speed_cm_s = loc->speed_cm_s; g_speed_ms = mono_ms();
         loc->course_cdeg = pos_hdg_to_cdeg(pos_hdg);
         loc->flags |= CPL_LOC_HAS_COURSE;
     }
     if (!raw_ok || (fix != 3 && fix != 4)) return;
     if (!pos_ok) {
-        if (raw_spd >= 0) { loc->speed_cm_s = raw_spd; loc->flags |= CPL_LOC_HAS_SPEED; }
+        if (raw_spd >= 0) { loc->speed_cm_s = raw_spd; loc->flags |= CPL_LOC_HAS_SPEED; g_speed_cm_s = raw_spd; g_speed_ms = mono_ms(); }
         if (raw_spd >= kGpsRawMinCourseSpd) {
             loc->course_cdeg = raw_hdg_to_cdeg(raw_hdg);
             loc->flags |= CPL_LOC_HAS_COURSE;
@@ -2660,7 +3361,7 @@ static int g_keys_xlat = 0, g_key_held = 0;
  * mfl_btn_hook does for the voice and telephone keys. A press stays with whoever took it until its release, for each
  * proxy instance (one message reaches several): a key BMW saw go down is BMW's until it comes up, and ours likewise. */
 struct QuietInst { const void* self; unsigned char bmw_down, own_down; };
-struct KeyQuiet { unsigned long valid, decode; int dec_n; QuietInst inst[4]; };
+struct KeyQuiet { unsigned long valid, decode, notify; int dec_n; QuietInst inst[4]; };
 static QuietInst* key_quiet_inst(KeyQuiet* q, const void* self) {
     for (int i = 0; i < 4; ++i) if (q->inst[i].self == self) return &q->inst[i];
     for (int i = 0; i < 4; ++i) if (!q->inst[i].self) { q->inst[i].self = self; return &q->inst[i]; }
@@ -2695,8 +3396,8 @@ static void key_quiet_reset(KeyQuiet* q) {
 static void key_quiet_find(KeyQuiet* q, unsigned long h, int dec_n, const char* tag) {
     PttFns f = {0, 0, 0};
     int why = h ? ptt_scan_dec((const unsigned char*)h, PTT_SCAN_BYTES, h, &f, dec_n) : PTT_SCAN_NO_CALLS;
-    q->valid = 0; q->decode = 0; q->dec_n = dec_n; key_quiet_reset(q);
-    if (why == PTT_SCAN_OK) { q->valid = f.valid; q->decode = f.decode; }
+    q->valid = 0; q->decode = 0; q->notify = 0; q->dec_n = dec_n; key_quiet_reset(q);
+    if (why == PTT_SCAN_OK) { q->valid = f.valid; q->decode = f.decode; q->notify = f.notify; }
     char t[160]; unsigned n = put_str(t, 0, tag);
     n = put_str(t, n, why == PTT_SCAN_OK ? ": CarPlay's while it is the source, valid " : ": HmiMain's handler always runs, scan");
     if (why == PTT_SCAN_OK) { n = put_hex(t, n, f.valid); n = put_str(t, n, " decode "); n = put_hex(t, n, f.decode); }
@@ -2845,10 +3546,11 @@ static int key_hook(int which, void* self, void* msg) {
 static int key_hook_mfl(void* self, void* msg) { return key_hook(0, self, msg); }
 static int key_hook_panel(void* self, void* msg) { return key_hook(1, self, msg); }
 
-/* ---- steering wheel with a scroll wheel: mfl_wheel (turn, default skip), mfl_wheel_press (push, default play_pause) ---- */
+/* ---- steering wheel with a scroll wheel: mfl_wheel (turn, default list), mfl_wheel_press (push, default play_pause) ---- */
 /* mfl_roller.h: the proxies, their values and the checks. F-series wheels have it in place of the search keys. While 0x80
  * (AUX IN) is the source the cluster says "AUX active. Steer. wheel switch controls inactive!", as with any AUX source,
  * but the head unit still gets its messages. Down is next, as in a track list.
+ * Turn (mfl_wheel=list): BMW's track list in the cluster, track_list.h; roller_list below.
  * Turn (mfl_wheel=skip): one next / previous a flick, while 0x80 is ours and listed, no Siri or call sound is on, and
  * no skip key is held. Push (mfl_wheel_press): a short push is a tap of its action on the release; a media action
  * (play_pause, play, pause, next, prev) is gated as the turn is, any other as on the other steering-wheel buttons
@@ -2856,7 +3558,9 @@ static int key_hook_panel(void* self, void* msg) { return key_hook(1, self, msg)
  * listeners (key_quiet_*), so the cluster does not react; a long push then does nothing. Otherwise HmiMain's handler
  * runs and the phone gets nothing. stock: that half is not hooked. No addresses per build: the handler is the vtable's
  * entry 8 (dlsym), and it and its getter must be the code mfl_roller.h describes, or there is no hook; if ptt_scan
- * does not find its functions, HmiMain's handler always runs first (and the phone still gets the wheel). */
+ * does not find its functions, HmiMain's handler always runs first (and the phone still gets the wheel).
+ * Where the cluster's list shows our track (ki_install), a turn goes to HmiMain's handler too: it is what opens that list.
+ * mfl_wheel=list: a turn moves the mark in the phone's queue there (ki_list_*), a push plays the marked entry. */
 static const char* const kRollerVtable[2] = {"_ZTVN22CPxyControlElementsMFL12CRotaryStepsE",
                                              "_ZTVN22CPxyControlElementsMFL12CRotaryPressE"};
 static unsigned long* g_rol_slot[2] = {0, 0};
@@ -2865,34 +3569,91 @@ static Roller g_rol;                               /* .bss */
 static KeyQuiet g_rol_q[2];
 static int g_rol_logged = 0;
 static int roller_source_ok() {
+    if (g_ring_list) return g_cp_input && g_cp_busy && g_cp_busy() && g_ent_seen && !g_ent_gone_ms && !g_key_held;
     return g_cp_input && g_cp_busy && g_cp_busy() && media_held() && g_ent_seen && !g_ent_gone_ms && g_v.st == V_IDLE &&
            !g_key_held;
 }
+static int ki_hooked();               /* below: the cluster's list */
+static int ki_list_ok();
+static int ki_turn(int down, unsigned long now);
+static int ki_pick(unsigned long now);
 static int roller_push_ok();          /* below, beside the other steering-wheel buttons */
+static int ki_list_wanted(int push);  /* below: the entertainment list takes the wheel */
 static void roller_push_send();
+static int tl_source_ok() { return roller_source_ok(); }
+#include "track_list.h"
+static int hud_drawing();                         /* the cluster arrows show the turn: no text box over them */
+#include "cluster_dirs.h"
+/* mfl_wheel=list, while CarPlay may have the wheel. Only the cluster thread's proxy counts: a turn opens the list first
+ * and goes to BMW's listeners then, a push is BMW's while the list is open and mfl_wheel_press otherwise. BMW's other
+ * listeners get nothing, as with mfl_wheel=skip. */
+static int roller_list(int push, void* self, void* msg, int* rc) {
+    KeyQuiet* q = &g_rol_q[push];
+    QuietInst* in = key_quiet_inst(q, self);
+    if (!q->notify || !in) return 0;
+    unsigned long app = tl_app();
+    int bmw = push && app && tl_visible(app) != 0;         /* a menu is open: the push is for it */
+    if (!key_quiet_take(q, in, (push ? roller_push_ok() : roller_source_ok()) && !bmw)) {
+        *rc = ((MsgHandler)g_rol_orig[push])(self, msg);
+        if (push && *rc == 1) key_quiet_note(in, 0, *(const int*)((const char*)self + 124) == 1);
+        return 1;
+    }
+    *rc = key_quiet_decode(q, self, msg);
+    if (*rc != 1) return 1;
+    unsigned long now = (unsigned long)mono_ms();
+    if (push) {
+        int raw = *(const int*)((const char*)self + 124);
+        key_quiet_note(in, 1, raw == 1);
+        if (app && roller_push(&g_rol, self, raw, now) == ROLLER_SHORT_PUSH && roller_push_ok()) roller_push_send();
+        return 1;
+    }
+    if (!app) return 1;
+    unsigned raw = *((const unsigned char*)self + 124);
+    if (roller_steps(raw)) {
+        g_tl_mode = 0;                                     /* the wheel: the song, also over a direction shown */
+        int open = tl_open(app);
+        tl_log(open ? "turn" : "turn, BMW's", (int)raw);
+    }
+    ((void (*)(void*, void*))q->notify)((char*)self + 80, self);
+    ((void (*)(void*, void*))q->notify)((char*)self + 112, self);
+    return 1;
+}
+static void hud_long_push();          /* below: the cluster arrows on / off */
 static int roller_hook(int push, void* self, void* msg) {
     int op = *((const unsigned char*)msg + 8);             /* before the handler: 12 is a status message */
+    /* BMW's Bluetooth window (track_list.h), unless the entertainment list can show a queue (ki_track.h): the phone's,
+     * or the songs heard since CarPlay began. A push goes to that list while it is up. */
+    if (op == 12 && g_tl_vt[TLV_UNIT] && !ki_list_wanted(push)) { int lrc; if (roller_list(push, self, msg, &lrc)) return lrc; }
     int ok = push ? roller_push_ok() : roller_source_ok();
     QuietInst* in = op == 12 ? key_quiet_inst(&g_rol_q[push], self) : 0;
-    int ours = key_quiet_take(&g_rol_q[push], in, ok);
+    int loud = !push && ki_hooked();
+    int ours = loud ? 0 : key_quiet_take(&g_rol_q[push], in, ok);
     int rc = ours ? key_quiet_decode(&g_rol_q[push], self, msg) : ((MsgHandler)g_rol_orig[push])(self, msg);
     if (op != 12 || rc != 1) return rc;
     const char* val = (const char*)self + 124;
     int raw = push ? *(const int*)val : (int)*(const unsigned char*)val;
     if (push) key_quiet_note(in, ours, raw == 1);
-    if (g_rol_q[push].valid) ok = ours && ok;              /* sent only what BMW did not get, and only while still open */
+    if (g_rol_q[push].valid && !loud) ok = ours && ok;              /* sent only what BMW did not get, and only while still open */
     unsigned long now = (unsigned long)mono_ms();
-    int act = push ? roller_push(&g_rol, self, raw, now) : roller_turn(&g_rol, self, (unsigned)raw, now);
+    struct cpl_queue queue;
+    int down = 0, list = !push && ok && loud && ki_list_ok() && btn_cfg()->action[CPL_BTN_MFL_WHEEL] == CPL_ACT_LIST && (g_song_list || g_calls_shown) && cicplay_queue(&queue);
+    if (list) down = roller_list(&g_rol, self, (unsigned)raw, now);
+    int act = list ? ROLLER_NONE : push ? roller_push(&g_rol, self, raw, now) : roller_turn(&g_rol, self, (unsigned)raw, now);
     if (g_logs && g_rol_logged < 400) {
         char t[128]; unsigned n = put_str(t, 0, push ? "KEY roller push=" : "KEY roller turn="); n = put_int(t, n, raw);
         n = put_str(t, n, " proxy="); n = put_hex(t, n, (unsigned long)self);
         n = put_str(t, n, act == ROLLER_NEXT ? " next" : act == ROLLER_PREVIOUS ? " previous"
-                        : act == ROLLER_SHORT_PUSH ? " short push" : " -");
+                        : act == ROLLER_SHORT_PUSH ? " short push" : act == ROLLER_LONG_PUSH ? " long push" : " -");
         n = put_str(t, n, ours ? " (CarPlay's)" : ok ? " (BMW's too)" : " (BMW's)"); t[n] = 0; clog(t);
         ++g_rol_logged;
     }
+    if (down) ki_turn(down, now);
+    if (act == ROLLER_LONG_PUSH) {                         /* whoever had it: the cluster arrows on / off, in a session */
+        hud_long_push();
+        return rc;
+    }
     if (!act || !ok) return rc;
-    if (push) { roller_push_send(); return rc; }
+    if (push) { if (!ki_pick(now)) roller_push_send(); return rc; }
     int b = act == ROLLER_NEXT ? AP_BUTTON_NEXT : AP_BUTTON_PREVIOUS;
     if (g_cp_input(CICPLAY_IN_BUTTON, b, 1) == 0) g_cp_input(CICPLAY_IN_BUTTON, b, 0);
     return rc;
@@ -2900,6 +3661,7 @@ static int roller_hook(int push, void* self, void* msg) {
 static int roller_hook_turn(void* self, void* msg) { return roller_hook(0, self, msg); }
 static int roller_hook_push(void* self, void* msg) { return roller_hook(1, self, msg); }
 static void roller_install(void* self) {
+    if (btn_cfg()->action[CPL_BTN_MFL_WHEEL] == CPL_ACT_LIST) tl_install(self); else g_tl_vt[TLV_UNIT] = 0;
     for (int k = 0; k < 2; ++k) {
         if (g_rol_slot[k]) continue;
         if (btn_cfg()->action[k ? CPL_BTN_MFL_WHEEL_PRESS : CPL_BTN_MFL_WHEEL] == CPL_ACT_STOCK) {
@@ -2930,6 +3692,1202 @@ static void roller_restore() {
     g_rol.down = 0;
 }
 
+/* ---- CarPlay dark with the car ("Dark mode" page) ---- */
+/* dark_mode.h. The car reports every change of both signals to whoever asked to be told (MOST Notification). HmiMain's
+ * vehicle proxy does that for CPxyVehicle::CDippedBeam (at +3564) while one of BMW's apps wants controls.headlights;
+ * here both are asked the same way, and the place where a value comes in (vtable entry 8) is wrapped: the phone is told at
+ * once. The values are also asked for, every 3 s, until a report has come unasked; then every 30 s, in case the
+ * subscription is lost. HmiMain adds the day / night function (C31, at +12812) to its proxy only on some car codings,
+ * BMW's map (another process) always listens to it: where HmiMain did not, it is added here by HmiMain's own call.
+ * Only with a choice other than never, only in the build whose code was read (fingerprints), only on the HMI thread.
+ * "Always" needs none of the car's signals: it works in every build. */
+static const DarkCode kDarkCode1123B[] = {
+    {0x08cc6460UL, 0x3a, 0x983eb645u},    /* the vehicle proxy, 0 if there is none */
+    {0x08cc794cUL, 0x78, 0x163c6e6cu},    /* CDippedBeam: ask for the value */
+    {0x08cc79e4UL, 0xc2, 0xa56a334bu},    /*              a value comes in: u16 at +124, the beam at +128 */
+    {0x08d19ea4UL, 0x12, 0xbfdf614bu},    /* a value is there: int at +100 */
+    {0x08d1a228UL, 0x128, 0xed471da6u},   /* ask to be told of changes (vtable entry 15) */
+    {0x08cced9cUL, 0x84, 0x00dfd11du},    /* CDayNight_ChangeOver: a value comes in, at +124 */
+    {0x08d19d40UL, 0x16, 0x6c3f4727u},    /* add a function to a proxy, through its vtable entry 5: */
+    {0x08d190d8UL, 0x56, 0x7cdc3760u},
+    {0x08d1e904UL, 0x2a, 0x8bc69e75u},    /* message: make */
+    {0x08d1a3a8UL, 0xc2, 0xa4112d55u},    /*          address, with its operation */
+    {0x08d1a490UL, 0xa6, 0xe98ef3e2u},    /*          send */
+    {0x0820cac0UL, 0x14, 0xed2848d2u},    /*          end */
+};
+/* The same functions in B1107-501-1123S, found by the same fingerprints (same length, same code); the offsets of both signals
+ * and their vtables (entries 5, 8, 15) were checked in its CPxyVehicle constructor, 0x08cc5a28. */
+static const DarkCode kDarkCode1123S[] = {
+    {0x08cc76f0UL, 0x3a, 0x983eb645u},
+    {0x08cc8bdcUL, 0x78, 0x163c6e6cu},
+    {0x08cc8c74UL, 0xc2, 0xa56a334bu},
+    {0x08d1b26cUL, 0x12, 0xbfdf614bu},
+    {0x08d1b5f0UL, 0x128, 0xed471da6u},
+    {0x08cd002cUL, 0x84, 0x00dfd11du},
+    {0x08d1b108UL, 0x16, 0x6c3f4727u},
+    {0x08d1a4a0UL, 0x56, 0x7cdc3760u},
+    {0x08d1fcccUL, 0x2a, 0x8bc69e75u},
+    {0x08d1b770UL, 0xc2, 0xa4112d55u},
+    {0x08d1b858UL, 0xa6, 0xe98ef3e2u},
+    {0x0820cc80UL, 0x14, 0xed2848d2u},
+};
+static const DarkCode* g_dark_code = 0;
+enum { DARK_BEAM = 3564, DARK_DAY = 12812, DARK_DAY_FN = 0xc31, DARK_READ_MS = 1000, DARK_ASK_MS = 3000, DARK_ASK_RARE_MS = 30000,
+       DARK_ANSWER_MS = 1500, DARK_DAY_WAIT_MS = 6000 };
+typedef int (*DarkIn)(void*, void*);
+struct DarkSignal {
+    int at, value_at;                                      /* in the proxy; the value in the signal */
+    const char* name;
+    unsigned long vptr;
+    unsigned long* slot; DarkIn orig;                      /* orig is kept after restore */
+    int raw, last, pushed, refused;                        /* raw: -1 no value, -2 not read yet; last: the last usable one */
+    long ask;
+    char* told;                                            /* the object we asked to be told of */
+};
+static DarkSignal g_dark_s[2] = {{DARK_BEAM, 128, "dark mode: dipped beam (0 off, -1 no value yet)", 0, 0, 0, -2, -1, 0, 0, 0, 0},
+                                 {DARK_DAY, 124, "dark mode: day / night (1 day, 2 night, -1 no value yet)", 0, 0, 0, -2, -1, 0, 0, 0, 0}};
+static int g_dark_ok = 0, g_dark_why = -1, g_dark = -1, g_dark_mode = DARK_NEVER;
+static int g_dark_told = 0;                                /* this session began with a look the phone can change */
+static int g_dark_day_gone = 0;                            /* no day / night from this car: the beam has to do */
+static unsigned long g_dark_vptr = 0;
+static long g_dark_read = 0, g_dark_since = 0;
+static void dark_log(int why) {
+    static const char* const t[] = {"dark mode: reading the car's signals", "dark mode: no vehicle proxy", "dark mode: vehicle proxy not connected",
+                                    "dark mode: dipped beam not recognised"};
+    if (why == g_dark_why) return;
+    g_dark_why = why; clog(t[why]);
+}
+/* The line on the page: what the car says now, or that the choice has to wait. */
+static void dark_line() {
+    if (!g_dark_told) { ui(g_app, MODEL_DARK_LINE, g_dark_mode == DARK_NEVER ? "" : CPL_MSG_DARK_NEXT); return; }
+    int b = dark_by_beam(g_dark_s[0].last), d = dark_by_day(g_dark_s[1].last);
+    char t[96]; unsigned n = put_str(t, 0, CPL_MSG_DARK_BEAM);
+    n = put_str(t, n, b < 0 ? CPL_MSG_DARK_UNKNOWN : b ? CPL_MSG_SET_ON : CPL_MSG_SET_OFF);
+    n = put_str(t, n, CPL_MSG_DARK_DAY);
+    n = put_str(t, n, d < 0 ? CPL_MSG_DARK_UNKNOWN : d ? CPL_MSG_DARK_IS_NIGHT : CPL_MSG_DARK_IS_DAY);
+    t[n] = 0; ui(g_app, MODEL_DARK_LINE, t);
+}
+static void dark_decide() {
+    int v = dark_want(g_dark_mode, g_dark_s[0].last, g_dark_s[1].last, g_dark_day_gone);
+    if (v < 0 || v == g_dark) return;
+    g_dark = v; cicplay_night(v); clog_val("dark mode: CarPlay dark", v);
+}
+static void dark_take(int k, char* sig) {
+    DarkSignal& s = g_dark_s[k];
+    int raw = ((int (*)(void*))g_dark_code[3].at)(sig) ? *(int*)(sig + s.value_at) : -1;
+    if (raw == s.raw) return;
+    s.raw = raw; clog_val(s.name, raw);
+    if ((k ? dark_by_day(raw) : dark_by_beam(raw)) < 0) return;    /* says nothing: the last one stays */
+    s.last = raw;
+    dark_line(); dark_decide();
+}
+static int dark_in(int k, void* self, void* msg) {
+    DarkSignal& s = g_dark_s[k];
+    int op = *((const unsigned char*)msg + 8), rc = s.orig(self, msg);
+    if (!g_dark_ok) return rc;
+    if (op != 12) { if (!s.refused) { s.refused = 1; clog(s.name); clog_val("  the car answered with operation", op); } return rc; }
+    long now = mono_ms();
+    if (!s.pushed && s.told && s.ask && now - s.ask > DARK_ANSWER_MS) {
+        s.pushed = 1; clog(s.name); clog("  the car reports changes by itself");
+    }
+    dark_take(k, (char*)self);
+    return rc;
+}
+static int dark_in_beam(void* self, void* msg) { return dark_in(0, self, msg); }
+static int dark_in_day(void* self, void* msg) { return dark_in(1, self, msg); }
+static void dark_ask(int k, char* sig) {
+    if (!k) { ((int (*)(void*, unsigned))g_dark_code[1].at)(sig, 0); return; }
+    unsigned long m[16] = {0};                             /* as CDippedBeam's, without its parameter: C31 has none */
+    ((void (*)(void*, int))g_dark_code[8].at)(m, -1);
+    if (((int (*)(void*, void*, int))g_dark_code[9].at)(sig, m, 1)) ((int (*)(void*, void*))g_dark_code[10].at)(sig, m);
+    ((void (*)(void*))g_dark_code[11].at)(m);
+}
+/* 1 if the signal is there and is looked after. */
+static int dark_signal(int k, char* p, long now) {
+    DarkSignal& s = g_dark_s[k];
+    char* sig = p + s.at;
+    if (*(unsigned long*)sig != s.vptr) { s.told = 0; return 0; }
+    if (k && !*(char**)(sig + 20)) {
+        ((void (*)(void*, void*, unsigned))g_dark_code[6].at)(sig, p, DARK_DAY_FN);
+        clog_val("dark mode: day / night added to HmiMain's vehicle proxy", *(char**)(sig + 20) == p);
+    }
+    if (*(char**)(sig + 20) != p) { s.told = 0; return 0; }
+    if (s.told != sig) { s.told = sig; s.pushed = 0; ((int (*)(void*))g_dark_code[4].at)(sig); }
+    dark_take(k, sig);
+    if (!s.ask || now - s.ask >= (s.pushed || s.refused ? DARK_ASK_RARE_MS : DARK_ASK_MS)) {
+        s.ask = now ? now : 1;
+        dark_ask(k, sig);
+    }
+    return 1;
+}
+static void dark_tick(long now) {
+    if (!g_dark_ok || (g_dark_read && now - g_dark_read < DARK_READ_MS)) return;
+    g_dark_read = now ? now : 1;
+    char* p = (char*)((void* (*)(int))g_dark_code[0].at)(0);
+    int why = !p || *(unsigned long*)p != g_dark_vptr ? 1 : *(int*)(p + 88) != 2 || !*(void**)(p + 52) ? 2 : 0;
+    if (why) { g_dark_s[0].told = g_dark_s[1].told = 0; g_dark_since = 0; dark_log(why); return; }
+    dark_log(dark_signal(0, p, now) ? 0 : 3);
+    dark_signal(1, p, now);
+    if (!g_dark_since) g_dark_since = g_dark_read;
+    if (!g_dark_day_gone && g_dark_s[1].last < 0 && now - g_dark_since >= DARK_DAY_WAIT_MS) {
+        g_dark_day_gone = 1; clog("dark mode: the car does not say day or night: at night = with the lights on");
+        dark_decide();
+    }
+}
+static void dark_install(void* self) {
+    g_dark_why = -1; g_dark_ok = 0; g_dark_read = g_dark_since = 0; g_dark = -1; g_dark_day_gone = 0;
+    for (int k = 0; k < 2; ++k) {
+        DarkSignal& s = g_dark_s[k];
+        s.raw = -2; s.last = -1; s.pushed = s.refused = 0; s.ask = 0; s.told = 0;
+    }
+    char t[16]; int f = open(CPL_DARK_TXT, 0), n = f < 0 ? 0 : read(f, t, sizeof t);
+    if (f >= 0) close(f);
+    g_dark_mode = dark_mode_of(t, n);
+    g_dark_told = g_dark_mode != DARK_NEVER;
+    if (!g_dark_told) { clog("dark mode: never"); return; }
+    clog_val("dark mode: chosen (1 with the lights, 2 at night, 3 always)", g_dark_mode);
+    dark_decide();                                         /* always: at once, without the car */
+    g_dark_code = !g_iba_profile ? 0 : str_eq(g_iba_profile->name, "B1107-501-1123B (F10 1107)") ? kDarkCode1123B :
+                  str_eq(g_iba_profile->name, "B1107-501-1123S (F30 Rev 76617)") ? kDarkCode1123S : 0;
+    if (!self || !g_dark_code) { clog("dark mode: the car's signals not read in this HmiMain"); return; }
+    unsigned long* vt = (unsigned long*)dlsym(self, "_ZTV11CPxyVehicle");
+    unsigned long* st[2] = {(unsigned long*)dlsym(self, "_ZTVN11CPxyVehicle11CDippedBeamE"),
+                            (unsigned long*)dlsym(self, "_ZTVN11CPxyVehicle20CDayNight_ChangeOverE")};
+    static const int in[2] = {2, 5};                       /* g_dark_code: where each one's value comes in */
+    static const DarkIn hook[2] = {&dark_in_beam, &dark_in_day};
+    int ok = vt && st[0] && st[1];
+    for (int k = 0; ok && k < 2; ++k)
+        ok = (g_dark_s[k].slot || st[k][8] == g_dark_code[in[k]].at) && st[k][15] == g_dark_code[4].at && st[k][5] == g_dark_code[7].at;
+    for (unsigned i = 0; ok && i < IBA_N(kDarkCode1123B); ++i)
+        ok = dark_fnv((const unsigned char*)g_dark_code[i].at, g_dark_code[i].bytes) == g_dark_code[i].fnv;
+    if (ok) {
+        g_dark_vptr = (unsigned long)(vt + 2);
+        for (int k = 0; k < 2; ++k) {
+            DarkSignal& s = g_dark_s[k];
+            s.vptr = (unsigned long)(st[k] + 2);
+            if (!s.slot) { s.orig = (DarkIn)st[k][8]; s.slot = st[k] + 8; *s.slot = (unsigned long)hook[k]; }
+        }
+    }
+    g_dark_ok = ok;
+    clog_val("dark mode ready", ok);
+}
+static void dark_restore() {
+    static const DarkIn hook[2] = {&dark_in_beam, &dark_in_day};
+    g_dark_ok = 0; g_dark_told = 0;
+    for (int k = 0; k < 2; ++k) {
+        DarkSignal& s = g_dark_s[k];
+        if (s.slot && *s.slot == (unsigned long)hook[k]) *s.slot = (unsigned long)s.orig;
+        s.slot = 0;
+    }
+}
+/* The page was opened or a choice was made. Without a session, and in one that began with never (the phone was not offered a
+ * dark look): dark_install() reads the choice at the next Connect. */
+static void hmi_on_dark(void*, int mode) {
+    int changed = mode != g_dark_mode;
+    g_dark_mode = mode;
+    if (changed && g_dark_told) dark_decide();
+    dark_line();
+}
+
+/* ---- live car data recorder (livedata.on, live_data.h) ---- */
+/* While the recorder above runs in live mode: once, every value of HmiMain's vehicle proxy is written down with its function
+ * number, and the ones marked in kLiveName are asked to report changes, with the same call dark mode uses (the property's
+ * vtable entry 15, which must be that call). Nothing else is sent; what comes back is summed per function, once a minute.
+ * Only in a build where dark mode's code is the known one (its fingerprints), only on the HMI thread. */
+enum { LIVE_ASK_AGAIN_MS = 60000, LIVE_LINES = 2500 };
+static LiveSum g_live[LIVE_FNS]; static unsigned g_live_used = 0, g_live_full = 0;
+static int g_live_state = 0;                     /* 0 not yet, 1 listed and asked, -1 off */
+static long g_live_asked = 0; static int g_live_lines = 0, g_live_again = 0;
+static void live_line(const char* b) { if (g_live_lines < LIVE_LINES) { ++g_live_lines; clog(b); } }
+/* Car test 15 additions: the bytes of every answer that is not a status (op 12), each message of a few rare values in full,
+ * and each hard brake, acceleration or corner as one line (peak, how long, the speed then). */
+enum { LIVE_EVENT_ON = 2000, LIVE_EVENT_OFF = 1000, LIVE_WATCH_LINES = 600 };
+struct LiveAxis { unsigned short fn; const char* name; int on; int peak; long since; };
+static LiveAxis g_live_axis[] = {
+    {0x622, "brake/accelerate", 0, 0, 0}, {0x623, "corner", 0, 0, 0}, {0x624, "turn rate", 0, 0, 0},
+};
+static unsigned g_live_speed = 0;                /* last 0x621 word: 1/64 km/h */
+static int g_live_watch = 0;
+static int live_watched(unsigned fn) {
+    return fn == 0xc01 || fn == 0x22e || fn == 0x22b || fn == 0x228 || fn == 0x229 || fn == 0x626 || fn == 0x200
+        || fn == 0x201 || fn == 0x206 || fn == 0x207 || fn == 0x20a || fn == 0x20b || fn == 0xc02 || fn == 0xc09
+        || fn == 0x250 || fn == 0xcba;
+}
+static unsigned live_put_bytes(char* b, unsigned n, const CrNote* c) {
+    unsigned k, m = c->n < c->len ? c->n : c->len; if (m > 16) m = 16;
+    for (k = 0; k < m; ++k) n = cw_put(b, n, k ? " " : "", c->data[k], 2);
+    return n;
+}
+static void live_axis(const CrNote* c) {
+    unsigned m = c->n < c->len ? c->n : c->len;
+    if (c->fn == 0x621 && m >= 2) { g_live_speed = live_u16(c->data, m, 0); return; }
+    for (unsigned i = 0; i < sizeof g_live_axis / sizeof g_live_axis[0]; ++i) {
+        LiveAxis* a = &g_live_axis[i];
+        if (a->fn != c->fn || m < 2) continue;
+        int d = (int)live_u16(c->data, m, 0) - 32768, ad = d < 0 ? -d : d;
+        if (!a->on) {
+            if (ad >= LIVE_EVENT_ON) { a->on = 1; a->peak = d; a->since = mono_ms(); }
+        } else {
+            if (ad > (a->peak < 0 ? -a->peak : a->peak)) a->peak = d;
+            if (ad < LIVE_EVENT_OFF) {
+                a->on = 0; char b[160]; unsigned n = put_str(b, 0, "LIVE: event "); n = put_str(b, n, a->name);
+                n = cw_put(b, n, " fn 0x", a->fn, 3); n = put_str(b, n, " peak "); n = put_int(b, n, a->peak);
+                n = put_str(b, n, " lasted "); n = put_int(b, n, (int)(mono_ms() - a->since));
+                n = put_str(b, n, " ms, speed 0x621="); n = put_int(b, n, (int)g_live_speed); b[n] = 0; live_line(b);
+            }
+        }
+    }
+}
+static void live_in(const CrNote* c) {
+    if (c->fn == 0xffff) return;
+    if (!live_take(g_live, &g_live_used, c->fn, c->data, c->n < c->len ? c->n : c->len)) ++g_live_full;
+    live_axis(c);
+    if (c->op != 12) {                           /* an error or another answer: a line each with its bytes, a few */
+        static int told = 0;
+        if (told < 80) {
+            ++told; char b[160]; unsigned n = put_str(b, 0, "LIVE: answer fn 0x"); n = cw_put(b, n, "", c->fn, 3);
+            n = cw_put(b, n, " op ", c->op, 1); n = cw_put(b, n, " len ", c->len, 2); n = put_str(b, n, ": ");
+            n = live_put_bytes(b, n, c); b[n] = 0; live_line(b);
+        }
+    } else if (live_watched(c->fn) && g_live_watch < LIVE_WATCH_LINES) {
+        static unsigned short last_fn[16]; static unsigned char last[16][16]; static unsigned char last_n[16]; static int used = 0;
+        unsigned m = c->n < c->len ? c->n : c->len; if (m > 16) m = 16;
+        int i; for (i = 0; i < used && last_fn[i] != c->fn; ++i) ;
+        if (i == used) { if (used >= 16) return; last_fn[used++] = c->fn; last_n[i] = 0xff; }
+        unsigned k; int same = last_n[i] == m;
+        for (k = 0; same && k < m; ++k) same = last[i][k] == c->data[k];
+        if (same) return;                        /* only when it changed */
+        last_n[i] = (unsigned char)m; for (k = 0; k < m; ++k) last[i][k] = c->data[k];
+        ++g_live_watch; char b[160]; unsigned n = put_str(b, 0, "LIVE: value fn 0x"); n = cw_put(b, n, "", c->fn, 3);
+        n = put_str(b, n, ": "); n = live_put_bytes(b, n, c); b[n] = 0; live_line(b);
+    }
+}
+static void live_summary() {
+    char b[200]; unsigned n;
+    for (unsigned i = 0; i < g_live_used; ++i) {
+        LiveSum* s = &g_live[i];
+        if (s->n == s->told) continue;
+        n = put_str(b, 0, "LIVE: fn 0x"); n = cw_put(b, n, "", s->fn, 3);
+        n = put_str(b, n, " came "); n = put_int(b, n, (int)(s->n - s->told)); n = put_str(b, n, " (all ");
+        n = put_int(b, n, (int)s->n); n = put_str(b, n, ", changed "); n = put_int(b, n, (int)s->changes);
+        n = cw_put(b, n, ") len ", s->len, 2); n = put_str(b, n, " first");
+        for (unsigned k = 0; k < LIVE_BYTES && k < s->len; ++k) n = cw_put(b, n, k & 1 ? "" : " ", s->first[k], 2);
+        n = put_str(b, n, " last");
+        for (unsigned k = 0; k < LIVE_BYTES && k < s->len; ++k) n = cw_put(b, n, k & 1 ? "" : " ", s->last[k], 2);
+        n = put_str(b, n, " word1 "); n = put_int(b, n, (int)s->w0min); n = put_str(b, n, ".."); n = put_int(b, n, (int)s->w0max);
+        if (s->len >= 4) { n = put_str(b, n, " word2 "); n = put_int(b, n, (int)s->w1min); n = put_str(b, n, ".."); n = put_int(b, n, (int)s->w1max); }
+        b[n] = 0; live_line(b);
+        s->told = s->n;
+    }
+    if (g_live_full) { clog_val("LIVE: functions not summed (table full)", (int)g_live_full); g_live_full = 0; }
+}
+/* The values of the proxy p: listed (list) and/or asked for (ask). Returns how many were asked. A row is used only if its
+ * vtable is its class's; an asked value HmiMain did not add is added with its number from kLive (dark mode's call), once. */
+static int live_walk(char* p, int list, int ask, void* self) {
+    enum { N = sizeof kLive / sizeof kLive[0] };
+    static unsigned long vptr[N]; static unsigned char added_here[N]; static int have = 0;
+    if (!have) {
+        for (unsigned i = 0; i < N; ++i) {
+            const char* c = kLive[i].cls; char sym[96]; unsigned len = 0, n;
+            for (const char* q = c; *q; ++q) ++len;
+            n = put_str(sym, 0, "_ZTVN11CPxyVehicle"); n = put_int(sym, n, (int)len); n = put_str(sym, n, c); n = put_str(sym, n, "E"); sym[n] = 0;
+            unsigned long v = self ? (unsigned long)dlsym(self, sym) : 0;
+            vptr[i] = v ? v + 8 : 0;
+        }
+        have = 1;
+    }
+    int asked = 0;
+    for (unsigned i = 0; i < N; ++i) {
+        const LiveValue& L = kLive[i];
+        char* sig = p + L.at; char b[160]; unsigned n;
+        if (!vptr[i] || *(unsigned long*)sig != vptr[i]) {
+            if (list) { n = put_str(b, 0, "LIVE: +"); n = put_int(b, n, L.at); n = put_str(b, n, " is not "); n = put_str(b, n, L.cls); b[n] = 0; live_line(b); }
+            continue;
+        }
+        int by_hmi = *(char**)(sig + 20) == p, rc = -9;
+        if (ask && L.asked && !by_hmi && !added_here[i] && !*(char**)(sig + 20)) {
+            ((void (*)(void*, void*, unsigned))g_dark_code[6].at)(sig, p, L.fn);
+            added_here[i] = 1;
+        }
+        int added = *(char**)(sig + 20) == p, fn = added ? *(unsigned short*)(sig + 28) : -1;
+        int callable = ((unsigned long*)(vptr[i] - 8))[15] == g_dark_code[4].at;
+        if (ask && L.asked && added && fn == L.fn && callable) { rc = ((int (*)(void*))g_dark_code[4].at)(sig); ++asked; }
+        if (!list) continue;
+        n = put_str(b, 0, "LIVE: "); n = put_str(b, n, L.cls + 1); n = cw_put(b, n, " fn 0x", L.fn, 3);
+        n = put_str(b, n, by_hmi ? " (HmiMain's)" : added_here[i] ? (added ? " (added by us)" : " (could not be added)") : " (not added)");
+        if (added && fn != L.fn) n = cw_put(b, n, " but has 0x", (unsigned)fn, 3);
+        if (L.asked) { if (rc == -9) n = put_str(b, n, callable ? " not asked" : " not asked (other code)"); else { n = put_str(b, n, " asked, rc "); n = put_int(b, n, rc); } }
+        b[n] = 0; live_line(b);
+    }
+    return asked;
+}
+/* HMI thread, every tick. */
+static void live_tick(long now) {
+    if (g_live_state < 0 || !g_cr_live || g_cr_state != 1 || pthread_self() != g_iba_tid) return;
+    if (!g_live_state) {
+        const DarkCode* code = !g_iba_profile ? 0 : str_eq(g_iba_profile->name, "B1107-501-1123B (F10 1107)") ? kDarkCode1123B :
+                               str_eq(g_iba_profile->name, "B1107-501-1123S (F30 Rev 76617)") ? kDarkCode1123S : 0;
+        int ok = code != 0;
+        for (unsigned i = 0; ok && i < IBA_N(kDarkCode1123B); ++i) ok = dark_fnv((const unsigned char*)code[i].at, code[i].bytes) == code[i].fnv;
+        if (!ok || (g_dark_code && g_dark_code != code)) { clog("LIVE: off, HmiMain's vehicle code is not the known one"); g_live_state = -1; return; }
+        g_dark_code = code;
+        char* p = (char*)((void* (*)(int))code[0].at)(0);
+        if (!p) return;                                    /* again at the next tick */
+        void* self = dlopen(0, 2);
+        clog_val("LIVE: values asked for", live_walk(p, 1, 1, self));
+        g_live_state = 1; g_live_asked = now;
+        return;
+    }
+    if (g_live_again < 3 && (unsigned long)(now - g_live_asked) >= (unsigned long)LIVE_ASK_AGAIN_MS) {
+        char* p = (char*)((void* (*)(int))g_dark_code[0].at)(0);
+        g_live_asked = now; ++g_live_again;
+        if (p) clog_val("LIVE: asked again", live_walk(p, 0, 1, 0));
+    }
+}
+
+/* ---- the track in the instrument cluster's entertainment list ---- */
+/* ki_track.h. KIListContent's send (vtable entry 18) is wrapped: while CarPlay's 0x80 is the source and the list is
+ * HmiMain's "AUX active" one, its first rows are sent with our title and artist. Only the rows' text pointers change,
+ * and only during HmiMain's own call; HmiMain's list, its rows, focus and closing stay as they are. A new title while
+ * that list is up: HmiMain is told to send the list again (its own "needs update" flags, which also give it a new
+ * list number). In every HmiMain that has the code this was read from (ki_code_ok: found from the vtable, compared by
+ * fingerprint); the queue as a list where the code that sends the list's position and style is the code that was read
+ * too, and those two are found beside the content in the car's memory (ki_list_here). */
+typedef int (*KiSend)(void*, unsigned, unsigned, unsigned);
+enum { KI_LIST_UP_MS = 10000, KI_CONTENT_AT = 1016 };     /* KI_CONTENT_AT: the content in the device, B1107-501-1123B */
+static unsigned long* g_ki_slot = 0;
+static KiSend g_ki_orig = 0;                       /* kept after restore */
+static int* g_ki_needs = 0; static int* g_ki_vis = 0; static void** g_ki_dev = 0;
+static unsigned g_ki_shown = 0;                    /* now playing's number in the list on the cluster, 0 none */
+static unsigned long g_ki_ms = 0;
+static int g_ki_logged = 0;
+static KiList g_ki_list;                           /* mfl_wheel=list */
+static int g_ki_listed = 0;                        /* what is on the cluster is the queue */
+static int g_ki_list_ok = 0;                       /* the queue can be shown, as far as is known */
+static unsigned long g_ki_vptr[3];                 /* what a content, position and info object begins with */
+static int g_ki_1123b = 0;                         /* the build all of this was read in: where the three are is known */
+static char* g_ki_content = 0;                     /* the content object beside which position and info were found */
+static int ki_source_ok() {
+    if (g_ring_list) return g_cp_busy && g_cp_busy() && g_ent_seen && !g_ent_gone_ms;   /* the call has the sound, not the list */
+    return g_cp_busy && g_cp_busy() && media_held() && g_ent_seen && !g_ent_gone_ms && g_v.st == V_IDLE;
+}
+/* The queue in BMW's own look (ki_track.h): our rows for this one call; position and info, which HmiMain sends right after the
+ * content in the same update, stay as we set them and are put back when the next update begins, unless HmiMain has set them
+ * anew by then. */
+static int g_ki_first = -1; static unsigned g_ki_rows_fnv = 0;
+static struct { int on; unsigned short was[3], ours[3]; int style; } g_ki_kept;
+static unsigned short* ki_position() { return (unsigned short*)(g_ki_content + KI_TO_POSITION + 58); }
+static int* ki_style() { return (int*)(g_ki_content + KI_TO_INFO + 80); }
+/* The AUX list is being sent from self: are its position and info where they were read? Asked once; a car where they are
+ * not has no list from then on (the wheel skips). */
+static int ki_list_here(char* self) {
+    if (!g_ki_list_ok) return 0;
+    if (self == g_ki_content) return 1;
+    int how = ki_parts_ok(self, g_ki_vptr) ? 1 : g_ki_1123b && g_ki_dev && *g_ki_dev && self - KI_CONTENT_AT == (char*)*g_ki_dev ? 2 : 0;
+    clog_val("cluster list: position and style (0 not found: no list, 1 by vtables, 2 by addresses)", how);
+    if (how) g_ki_content = self; else g_ki_list_ok = 0;
+    return how != 0;
+}
+static void ki_put_back() {
+    if (!g_ki_kept.on || !g_ki_content) { g_ki_kept.on = 0; return; }
+    unsigned short* p = ki_position();
+    if (p[0] == g_ki_kept.ours[0] && p[1] == g_ki_kept.ours[1] && p[2] == g_ki_kept.ours[2]) {
+        for (int i = 0; i < 3; ++i) p[i] = g_ki_kept.was[i];
+        if (*ki_style() == KI_STYLE) *ki_style() = g_ki_kept.style;
+    }
+    g_ki_kept.on = 0;
+}
+/* Fills rows and texts; returns how many. *fnv changes when one of them does. */
+/* The list's entries: 0 is a back arrow (a row of BMW's own kind: type 3, symbol 1, no text, as its lists have), then the
+ * queue: entry v is the queue's v - 1. Pushed on the arrow, the list closes. */
+/* 1: entry 0 is the back row. Not with the recent calls: that list goes by itself after a few seconds (owner). */
+static int ki_back() { return !g_calls_shown; }
+static int ki_fill(KiRow* row, KiText* text, const struct cpl_queue* q, int first, unsigned* fnv) {
+    int back = ki_back();
+    int count = q->count + back;
+    int n = count - first < KI_ROWS ? count - first : KI_ROWS;
+    *fnv = (unsigned)first * 31u + (unsigned)count;
+    for (int i = 0; i < n; ++i) {
+        if (back && first + i == 0) {                      /* a symbol row (type 3) shows empty in this list: text it is */
+            ki_text(&text[i], "<< Back");
+            KiRow r = {1, 0, 1, 0, 1, text[i].c, 0};
+            row[i] = r;
+            *fnv = *fnv * 16777619u ^ 0xbac0u;
+            continue;
+        }
+        char title[128], entry[128];
+        cicplay_queue_title(first + i - back, title, sizeof title);
+        ki_entry(entry, sizeof entry, first + i - back, title);
+        int len = ki_text(&text[i], entry);
+        if (!len) { ki_entry(entry, sizeof entry, first + i - back, ""); len = ki_text(&text[i], entry); }   /* only letters the cluster does not have */
+        KiRow r = {(unsigned short)(first + i + 1), 0, 1, 0, 1, text[i].c, 0};
+        row[i] = r;
+        *fnv = *fnv * 16777619u ^ ki_fnv((const unsigned char*)text[i].c, (unsigned)len * sizeof(KiChar));
+    }
+    return n;
+}
+static int ki_send_list(void* self, unsigned pos, unsigned dev, unsigned x, const struct cpl_queue* q) {
+    static KiText text[KI_ROWS]; static KiRow row[KI_ROWS];
+    unsigned char* rows = (unsigned char*)self + 60; KiRow** at = (KiRow**)((char*)self + 64);
+    unsigned char rows_was = *rows; KiRow* at_was = *at;
+    int back = ki_back();
+    g_ki_first = ki_first(g_ki_first, g_ki_list.at, q->count + back);
+    int n = ki_fill(row, text, q, g_ki_first, &g_ki_rows_fnv);
+    unsigned short* p = ki_position();
+    for (int i = 0; i < 3; ++i) g_ki_kept.was[i] = p[i];
+    g_ki_kept.ours[0] = (unsigned short)(q->count + back); g_ki_kept.ours[1] = (unsigned short)(q->index >= 0 ? q->index + 1 + back : 0); g_ki_kept.ours[2] = (unsigned short)(g_ki_list.at + 1);
+    for (int i = 0; i < 3; ++i) p[i] = g_ki_kept.ours[i];
+    g_ki_kept.style = *ki_style(); *ki_style() = KI_STYLE; g_ki_kept.on = 1;
+    *rows = (unsigned char)n; *at = row;
+    int rc = g_ki_orig(self, pos, dev, x);
+    if (*at == row) { *rows = rows_was; *at = at_was; }
+    if (g_logs && g_ki_logged < 120) {
+        ++g_ki_logged;
+        char t[160]; unsigned k = put_str(t, 0, "cluster list: ours, entries "); k = put_int(t, k, g_ki_first + 1); k = put_str(t, k, "-"); k = put_int(t, k, g_ki_first + n);
+        k = put_str(t, k, " of "); k = put_int(t, k, q->count); k = put_str(t, k, " playing="); k = put_int(t, k, q->index + 1);
+        k = put_str(t, k, " marked="); k = put_int(t, k, g_ki_list.at + 1); k = put_str(t, k, " rc="); k = put_int(t, k, rc); t[k] = 0; clog(t);
+    }
+    return rc;
+}
+static int ki_send(void* self, unsigned pos, unsigned dev, unsigned x) {
+    unsigned rows = *((unsigned char*)self + 60); char* row = *(char**)((char*)self + 64);
+    int ours = ki_source_ok();
+    if (!pos) ki_put_back();
+    if (!ours || pos || !rows || rows > KI_MAX_ROWS || !row) {
+        if (!pos) g_ki_shown = 0;
+        return g_ki_orig(self, pos, dev, x);
+    }
+    int aux = -1;                                          /* the row that says AUX */
+    for (unsigned i = 0; i < rows; ++i) {
+        const KiChar* c = *(const KiChar**)(row + KI_ROW_BYTES * i + 16);
+        int len = c ? ki_length(c) : -1;
+        if (len > 0 && aux < 0 && ki_has_aux(c, len)) aux = (int)i;
+        if (g_logs && g_ki_logged < 120) {
+            ++g_ki_logged;
+            const unsigned long* r = (const unsigned long*)(row + KI_ROW_BYTES * i);
+            char t[200]; unsigned n = put_str(t, 0, "cluster list row "); n = put_int(t, n, (int)i);
+            n = put_str(t, n, "/"); n = put_int(t, n, (int)rows); n = put_str(t, n, " tag="); n = put_int(t, n, *(const unsigned short*)r);
+            n = put_str(t, n, " type="); n = put_int(t, n, (int)r[1]); n = put_str(t, n, " fmt="); n = put_int(t, n, (int)r[2]);
+            n = put_str(t, n, ","); n = put_int(t, n, (int)r[3]); n = put_str(t, n, " sym="); n = put_int(t, n, (int)r[5]);
+            n = put_str(t, n, " len="); n = put_int(t, n, len);   /* never the text: names, numbers, stations */
+            t[n] = 0; clog(t);
+        }
+    }
+    int here = aux >= 0 && ki_list_here((char*)self);
+    if (g_logs && g_ki_logged < 120 && here) {
+        const char* info = g_ki_content + KI_TO_INFO;      /* KIListInfo: the list's format and its two texts */
+        ++g_ki_logged;
+        char t[220]; unsigned n = put_str(t, 0, "cluster list format="); n = put_int(t, n, *(const int*)(info + 60));
+        n = put_str(t, n, " colour="); n = put_int(t, n, *(const int*)(info + 64));
+        for (int k = 72; k <= 76; k += 4) {
+            const KiChar* c = *(const KiChar* const*)(info + k); int len = c ? ki_length(c) : -1;
+            n = put_str(t, n, " text length="); n = put_int(t, n, len);
+        }
+        t[n] = 0; clog(t);
+    }
+    static char title[128], artist[128], album[128];       /* HMI thread only */
+    static KiText text[KI_LINES];
+    unsigned number = cicplay_now_playing(title, sizeof title, artist, sizeof artist, album, sizeof album);
+    if (aux >= 0 && number) ki_lines(text, title, artist, album, (int)rows - aux);
+    struct cpl_queue q;
+    g_ki_listed = 0;
+    if (here && number && ki_list_on(&g_ki_list, (unsigned long)mono_ms()) && cicplay_queue(&q)) {
+        g_ki_listed = 1; g_ki_shown = number; g_ki_ms = (unsigned long)mono_ms();
+        if (g_ki_list.at > q.count) g_ki_list.at = q.count;
+        return ki_send_list(self, pos, dev, x, &q);
+    }
+    g_ki_first = -1;
+    if (aux < 0 || !number || text[0].length <= 0) { g_ki_shown = 0; return g_ki_orig(self, pos, dev, x); }
+    KiChar* kept[KI_LINES] = {0}; KiChar** at[KI_LINES] = {0};
+    int* dim[KI_LINES] = {0};                              /* format 1 is 1 in text that is only there to be read: the cluster draws it dim */
+    for (int k = 0; k < KI_LINES && (unsigned)(aux + k) < rows; ++k) {
+        at[k] = (KiChar**)(row + KI_ROW_BYTES * (aux + k) + 16);
+        if (!*at[k] || ki_length(*at[k]) < 0) { at[k] = 0; break; }
+        kept[k] = *at[k]; *at[k] = text[k].c;
+        int* f = (int*)(row + KI_ROW_BYTES * (aux + k) + 8);
+        if (*f == 1) { dim[k] = f; *f = 0; }
+    }
+    int rc = g_ki_orig(self, pos, dev, x);
+    for (int k = 0; k < KI_LINES; ++k) {
+        if (at[k] && *at[k] == text[k].c) *at[k] = kept[k];
+        if (dim[k]) *dim[k] = 1;
+    }
+    g_ki_shown = number; g_ki_ms = (unsigned long)mono_ms();
+    if (g_logs && g_ki_logged < 120) {
+        ++g_ki_logged;
+        char t[160]; unsigned n = put_str(t, 0, "cluster list sent with ours, first row "); n = put_int(t, n, aux);
+        n = put_str(t, n, " rc="); n = put_int(t, n, rc); n = put_str(t, n, " uses="); n = put_int(t, n, text[0].uses - 0x100000);
+        n = put_str(t, n, " thread="); n = put_int(t, n, (int)pthread_self()); t[n] = 0; clog(t);
+    }
+    return rc;
+}
+static int ki_hooked() { return g_ki_slot != 0; }
+static int ki_list_wanted(int push) {
+    struct cpl_queue q;
+    if (!g_ki_slot || !g_ki_list_ok || btn_cfg()->action[CPL_BTN_MFL_WHEEL] != CPL_ACT_LIST) return 0;
+    if (push) return ki_list_on(&g_ki_list, (unsigned long)mono_ms());
+    return roller_source_ok() && (g_song_list || g_calls_shown) && cicplay_queue(&q);
+}
+static int ki_list_ok() { return g_ki_slot != 0 && g_ki_list_ok; }
+/* HmiMain sends the list again, if it is up. */
+static void ki_again(unsigned long now) {
+    if (g_ki_slot && g_ki_shown && g_ki_needs && g_ki_vis && now - g_ki_ms < (unsigned long)KI_LIST_UP_MS) { *g_ki_vis = 1; *g_ki_needs = 1; }
+}
+static int ki_turn(int down, unsigned long now) {
+    struct cpl_queue q;
+    if (!cicplay_queue(&q)) return 0;
+    if (g_calls_shown && g_cp_calls) g_cp_calls(1);                /* the recent calls stay while the wheel turns */
+    int back = ki_back();                                  /* entry 0: the back row, with the songs */
+    ki_list_step(&g_ki_list, down, q.index >= 0 ? q.index + back : back, q.count + back, now);
+    if (g_logs && g_ki_logged < 120) { ++g_ki_logged; clog_val("cluster list: queue, marked entry", g_ki_list.at); }
+    /* The same rows on the cluster already: only the mark moves, as in BMW's own list, without a new list number. */
+    static KiText text[KI_ROWS]; static KiRow row[KI_ROWS]; unsigned fnv;
+    int first = ki_first(g_ki_first, g_ki_list.at, q.count + back);
+    ki_fill(row, text, &q, first, &fnv);
+    if (g_ki_listed && first == g_ki_first && fnv == g_ki_rows_fnv && g_ki_slot && g_ki_needs) *g_ki_needs = 1;
+    else ki_again(now);
+    return 1;
+}
+/* A push with the list up: plays the marked entry. 0: nothing to pick, the push has its usual action. */
+static int ki_pick(unsigned long now) {
+    struct cpl_queue q;
+    if (!ki_list_on(&g_ki_list, now) || !cicplay_queue(&q)) return 0;
+    g_ki_list.on = 0;
+    int back = ki_back();
+    if (back && g_ki_list.at == 0) {
+        clog("cluster list: back arrow picked, list closed");
+        if (g_calls_shown && g_cp_calls) g_cp_calls(0);
+        g_calls_shown = 0; ki_again(now); return 1;
+    }
+    g_calls_shown = 0;                                     /* cicplay_input takes the calls or the songs, as the list showed */
+    int entry = g_ki_list.at - back;
+    if (entry < 0 || entry == q.index || entry >= q.count) return 0;
+    clog_val("cluster list: queue, entry picked", entry);
+    return g_cp_input(CICPLAY_IN_QUEUE, entry, 0) == 0;
+}
+/* HMI thread, every tick: an incoming call puts the caller, Accept and Decline in the wheel list while it rings. */
+static void ring_tick(unsigned long now) {
+    int ring = g_cp_ringing && g_cp_busy && g_cp_busy() && g_cp_ringing() && btn_cfg()->action[CPL_BTN_MFL_WHEEL] == CPL_ACT_LIST;
+    if (ring && !g_ring_list) {
+        g_ring_list = 1; g_calls_shown = 1;
+        g_ki_list.on = 1; g_ki_list.at = 0; g_ki_list.ms = now;
+        clog("call ringing: Accept / Decline in the wheel list");
+        ki_again(now);
+    } else if (ring) {
+        g_calls_shown = 1;
+        if (g_ki_list.on) g_ki_list.ms = now;          /* stays while it rings */
+    } else if (g_ring_list) {
+        g_ring_list = 0; g_calls_shown = 0; g_ki_list.on = 0;
+        clog("call ringing over: the wheel list as before");
+        ki_again(now);
+    }
+}
+static void ki_tick(long now) {
+    ring_tick((unsigned long)now);
+    if (g_ki_listed && !ki_list_on(&g_ki_list, (unsigned long)now)) {
+        g_ki_listed = 0;
+        if (g_calls_shown && g_cp_calls) { g_cp_calls(0); g_calls_shown = 0; clog("recent calls: list closed by itself"); }
+        ki_again((unsigned long)now);
+    }
+    if (!g_ki_slot || !g_ki_shown || !g_ki_needs || !g_ki_vis) return;
+    if ((unsigned long)now - g_ki_ms > (unsigned long)KI_LIST_UP_MS || !ki_source_ok()) { g_ki_shown = 0; return; }
+    char title[128];
+    unsigned number = cicplay_now_playing(title, sizeof title, 0, 0, 0, 0);
+    if (!number || number == g_ki_shown) return;
+    g_ki_shown = number;                                   /* once per change, whether HmiMain sends it or not */
+    *g_ki_vis = 1; *g_ki_needs = 1;
+    if (g_logs && g_ki_logged < 120) { ++g_ki_logged; clog("cluster list: new track, HmiMain asked to send the list again"); }
+}
+static void ki_install(void* self) {
+    if (g_ki_slot || !self) return;
+    unsigned long* vt = (unsigned long*)dlsym(self, "_ZTVN17CStbKombiMiscFkts14CKIListContentE");
+    g_ki_needs = (int*)dlsym(self, "_ZN13CPeerICWindow14m_bNeedsUpdateE");
+    g_ki_vis = (int*)dlsym(self, "_ZN13CPeerICWindow23m_bAnyVisibilityChangedE");
+    g_ki_dev = (void**)dlsym(self, "_ZN13CPeerICWindow16m_pKombiMiscFktsE");
+    /* HmiMain's code is between these (as tui_code_ptr); the vtable's entry is only followed if it points there. */
+    int ok = vt && !(vt[18] & 3UL) && ki_code_ok((const unsigned char*)vt[18], (const unsigned char*)0x08000000UL, (const unsigned char*)0x0a000000UL);
+    const unsigned char* lo = (const unsigned char*)0x08000000UL; const unsigned char* hi = (const unsigned char*)0x0a000000UL;
+    unsigned long* part[2] = {(unsigned long*)dlsym(self, "_ZTVN17CStbKombiMiscFkts15CKIListPositionE"),
+                              (unsigned long*)dlsym(self, "_ZTVN17CStbKombiMiscFkts11CKIListInfoE")};
+    int code = ok && part[0] && part[1] && !(part[0][KI_PART_SEND] & 3UL) && !(part[1][KI_PART_SEND] & 3UL) &&
+               ki_list_code_ok((const unsigned char*)part[0][KI_PART_SEND], (const unsigned char*)part[1][KI_PART_SEND], lo, hi);
+    g_ki_vptr[0] = code ? (unsigned long)(vt + 2) : 0;     /* an object points behind the vtable's two leading words */
+    g_ki_vptr[1] = code ? (unsigned long)(part[0] + 2) : 0; g_ki_vptr[2] = code ? (unsigned long)(part[1] + 2) : 0;
+    g_ki_1123b = ok && g_ki_dev && g_iba_profile && str_eq(g_iba_profile->name, "B1107-501-1123B (F10 1107)") &&
+                 ki_fnv((const unsigned char*)kKiUpdate1123B.at, kKiUpdate1123B.bytes) == kKiUpdate1123B.fnv;
+    g_ki_list_ok = code || g_ki_1123b; g_ki_content = 0;
+    if (ok) {
+        g_ki_orig = (KiSend)vt[18]; g_ki_slot = vt + 18; g_ki_shown = 0; g_ki_logged = 0;
+        *g_ki_slot = (unsigned long)&ki_send;              /* one aligned store */
+    }
+    clog_val("cluster track hook (0 other code, 1 yes, 2 yes without the update flags)", ok ? (g_ki_needs && g_ki_vis ? 1 : 2) : 0);
+    if (ok) clog_val("cluster track: the queue as a list (0 no, 1 code known, 2 addresses known, 3 both)", (code ? 1 : 0) + (g_ki_1123b ? 2 : 0));
+}
+static void ki_restore() {
+    if (g_ki_slot && *g_ki_slot == (unsigned long)&ki_send) *g_ki_slot = (unsigned long)g_ki_orig;
+    ki_put_back();
+    g_ki_slot = 0; g_ki_shown = 0; g_ki_list.on = 0; g_ki_listed = 0; g_ki_first = -1; g_ki_list_ok = 0; g_ki_content = 0;
+}
+/* ---- the phone's turn arrows in the instrument cluster ---- */
+/* hud_arrow.h. Sent through HmiMain's own proxy of the cluster's drawing terminal (CPxyHUD_Terminal, FBlock 0x82, which
+ * HmiMain uses for the HUD's settings): a message is made and addressed as its setters do, then gets our function number.
+ * Operation 6 (start with result), whose sender handle is the area's number: that is how BMW's navigation here sends it
+ * (CicHighEceUsaSecond, SetVisibility at 0x089e70c4) and how the cluster finds the area. HmiMain knows no
+ * such functions: their answers end in its "unknown function" entry (vtable entry 11), which is wrapped only to count
+ * them for the log. BMW's navigation draws from another process into the same areas and goes first: nothing is sent
+ * while HmiMain says its guidance is on (CRG_GuidanceActive), or as long as that is not known.
+ * Only with CPLSET/arrows.on, only in the build whose code was read (fingerprints), only on the HMI thread. */
+static const HudCode kHudCode1123B[] = {
+    {0x08ce691cUL, 0x3a, 0xf3ddadc0u},    /* the proxy, 0 if there is none */
+    {0x08d1e904UL, 0x2a, 0x8bc69e75u},    /* message: make */
+    {0x08d1a3a8UL, 0xc2, 0xa4112d55u},    /*          address */
+    {0x08d1df84UL, 0x20, 0x86584b49u},    /*          add 16 bits */
+    {0x08d1de34UL, 0x20, 0x16478591u},    /*          add 8 bits */
+    {0x08d1a490UL, 0xa6, 0xe98ef3e2u},    /*          send */
+    {0x0820cac0UL, 0x14, 0xed2848d2u},    /*          end */
+    {0x08d15dccUL, 0xe8, 0xed3900e7u},    /* a message comes in: entry 11 is called with it in r11 */
+    {0x08c103ccUL, 0x3a, 0xc10c1b1eu},    /* the navigation's proxy, as BMW's menus get it; 0 if there is none */
+    {0x08d08108UL, 0x3ac, 0xf7330806u},   /* CSvcPlatformHB: a MOST message to the gateway (vtable entry 18) */
+    {0x08d07060UL, 0x52, 0xd9eec5fau},    /* the gateway's channel: open? */
+    {0x08d070bcUL, 0x90, 0x0e9fcb70u},    /*                        write */
+};
+/* The same functions in B1107-501-1123S, found by the fingerprints above (same length, same bytes), except the gateway's
+ * (entry 9): its own bytes, with the same channel (+2320) and the same open / write (entries 10, 11) as in 1123B. Its
+ * "unknown function" entry is 0x08d0dd28 (1123B: 0x08d0c960); +1736 is CHUDSelection in both. */
+static const HudCode kHudCode1123S[] = {
+    {0x08ce7ce4UL, 0x3a, 0xf3ddadc0u},
+    {0x08d1fcccUL, 0x2a, 0x8bc69e75u},
+    {0x08d1b770UL, 0xc2, 0xa4112d55u},
+    {0x08d1f34cUL, 0x20, 0x86584b49u},
+    {0x08d1f1fcUL, 0x20, 0x16478591u},
+    {0x08d1b858UL, 0xa6, 0xe98ef3e2u},
+    {0x0820cc80UL, 0x14, 0xed2848d2u},
+    {0x08d17194UL, 0xe8, 0xed3900e7u},
+    {0x08c11640UL, 0x3a, 0xc10c1b1eu},
+    {0x08d094d0UL, 0x3ac, 0x6d1ef3c3u},
+    {0x08d08428UL, 0x52, 0xd9eec5fau},
+    {0x08d08484UL, 0x90, 0x0e9fcb70u},
+};
+static const HudCode* g_hud_code = kHudCode1123B;   /* the build's table, chosen in hud_install */
+static unsigned long g_hud_unknown_fn = 0x08d0c960UL;
+enum { HUD_PROXY_FN = 1736, HUD_NAV_ACTIVE = 5312, HUD_PER_TICK = 14 };
+static volatile int g_hud_ok = 0;                  /* code checked, areas found, switch on */
+static unsigned long g_hud_vptr = 0, g_hud_nav_vptr = 0;
+static HudQueue g_hud_q;
+static int g_hud_shown = 0, g_hud_why = -1, g_hud_logged = 0;
+static int hud_drawing() { return g_hud_ok && g_hud_shown; }
+static unsigned g_hud_buf = 0; static int g_hud_kind = -1, g_hud_deg = 0;
+static char g_hud_dist[8], g_hud_unit[4];
+static unsigned long* g_hud_slot = 0; static unsigned long g_hud_orig = 0;
+static volatile unsigned g_hud_sent = 0, g_hud_good = 0, g_hud_bad = 0;
+static volatile unsigned g_hud_bad_fkt = 0, g_hud_bad_op = 0;
+typedef int (*HudUnknown)(void*, unsigned);
+extern "C" int cpl_hud_answer(void* self, unsigned fkt, const unsigned char* msg) {
+    if (msg && *(const unsigned short*)(msg + 6) == fkt && fkt >= 0x200) {
+        unsigned op = msg[8];
+        if (op == 0x0d || op == 0x0c) g_hud_good = g_hud_good + 1;
+        else { g_hud_bad = g_hud_bad + 1; g_hud_bad_fkt = fkt; g_hud_bad_op = op; }
+        return 1;                                  /* known: HmiMain makes no error of it */
+    }
+    return ((HudUnknown)g_hud_orig)(self, fkt);
+}
+#if defined(__SH4__) || defined(__sh__)
+/* The caller keeps the message in r11 (checked by fingerprint): pass it on as the third argument. */
+extern "C" int cpl_hud_unknown(void*, unsigned);
+__asm__(".text\n\t.align 2\n\t.globl cpl_hud_unknown\n\t.type cpl_hud_unknown,@function\n"
+        "cpl_hud_unknown:\n\tmov.l 1f,r0\n\tbraf r0\n\tmov r11,r6\n\tnop\n"
+        "1:\t.long cpl_hud_answer-cpl_hud_unknown-6\n");
+#else
+extern "C" int cpl_hud_unknown(void* self, unsigned fkt) { return cpl_hud_answer(self, fkt, 0); }
+#endif
+/* Every MOST message of HmiMain comes by here, on its way to the gateway and under the caller's lock. Only our drawing
+ * commands are sent by us, with the area kept (hud_gate_message); all others go on as they were. */
+enum { HUD_GATE_CHANNEL = 2320 };                  /* the channel, in CSvcPlatformHB */
+typedef int (*HudGate)(void*, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, const unsigned char*);
+static unsigned long* g_hud_gate_slot = 0; static unsigned long g_hud_gate_orig = 0;
+static volatile unsigned g_hud_kept = 0, g_hud_lost = 0;
+extern "C" int cpl_hud_gate(void* self, unsigned own, unsigned device, unsigned block, unsigned instance, unsigned fkt, unsigned op,
+                            unsigned len, const unsigned char* data) {
+    if (hud_is_drawing(block & 255, fkt & 0xffff, op)) {
+        unsigned char m[HUD_GATE_BYTES];
+        char* channel = (char*)self + HUD_GATE_CHANNEL;
+        unsigned n = hud_gate_message(m, device & 0xffff, block & 255, instance & 255, fkt & 0xffff, op, data, len);
+        int ok = n && ((int (*)(void*))g_hud_code[10].at)(channel) &&
+                 ((int (*)(void*, const void*, unsigned))g_hud_code[11].at)(channel, m, n);
+        if (ok) g_hud_kept = g_hud_kept + 1; else g_hud_lost = g_hud_lost + 1;
+        return ok;
+    }
+    return ((HudGate)g_hud_gate_orig)(self, own, device, block, instance, fkt, op, len, data);
+}
+static void hud_log(int why) {
+    static const char* const t[] = {"drawing", "no guidance from the phone", "BMW's navigation guides: ours steps aside",
+                                    "BMW's guidance state not known yet", "no channel to the cluster", "channel not connected"};
+    if (why == g_hud_why) return;
+    g_hud_why = why;
+    clog("cluster arrows:"); clog(t[why]);
+}
+/* HmiMain's proxy if it can send, else 0. */
+static char* hud_proxy() {
+    char* p = (char*)((void* (*)(int))g_hud_code[0].at)(0);
+    if (!p || *(unsigned long*)p != g_hud_vptr) { hud_log(4); return 0; }
+    char* fn = p + HUD_PROXY_FN;
+    if (*(char**)(fn + 20) != p || *(int*)(p + 88) != 2 || !*(void**)(p + 52)) { hud_log(5); return 0; }
+    return fn;
+}
+static HudAddress g_hud_bmw_at;                    /* BMW's navigation's address of the cluster */
+static int hud_send(char* fn, const HudCmd* c) {
+    unsigned long m[16] = {0};
+    ((void (*)(void*, int))g_hud_code[1].at)(m, -1);
+    int ok = ((int (*)(void*, void*, int))g_hud_code[2].at)(fn, m, 6);
+    unsigned char* h = (unsigned char*)m;
+    if (g_logs && !g_hud_logged) {
+        g_hud_logged = 1;
+        char t[120]; unsigned n = put_str(t, 0, "cluster arrows: channel device="); n = put_hex(t, n, *(unsigned short*)(h + 2));
+        n = put_str(t, n, " block="); n = put_int(t, n, h[4]); n = put_str(t, n, "."); n = put_int(t, n, h[5]);
+        n = put_str(t, n, " addressed="); n = put_int(t, n, ok); t[n] = 0; clog(t);
+    }
+    if (ok && h[4] == 0x82) {
+        if (g_hud_bmw_at.known && h[5] != g_hud_bmw_at.instance) {     /* as BMW's navigation says it */
+            static int told = 0;
+            if (!told) { told = 1; clog_val("cluster arrows: BMW's instance used instead of", h[5]); }
+            h[5] = (unsigned char)g_hud_bmw_at.instance;
+        }
+        *(unsigned short*)(h + 6) = c->fkt;
+        ok = ((int (*)(void*, unsigned))g_hud_code[3].at)(m, (unsigned)c->b[0] << 8 | c->b[1]);      /* the area */
+        for (int i = 2; ok && i < c->len; ++i) ok = ((int (*)(void*, unsigned))g_hud_code[4].at)(m, c->b[i]);
+        if (ok) ok = ((int (*)(void*, void*))g_hud_code[5].at)(fn, m);
+        if (ok) g_hud_sent = g_hud_sent + 1;
+    } else ok = 0;
+    ((void (*)(void*))g_hud_code[6].at)(m);
+    return ok;
+}
+/* BMW's own guidance: 1 on, 0 off, -1 not known. Asked of the navigation BMW's menus use, and of the one the GPS data
+ * comes from if that is another: on in either is on. */
+static int hud_bmw() {
+    static int told = 0;
+    void* nav[2] = {((void* (*)(int))g_hud_code[8].at)(0), g_nav_obj};
+    int state = -1, seen = 0;
+    for (int i = 0; i < 2; ++i) {
+        if (!nav[i] || (i && nav[1] == nav[0])) continue;
+        char* a = (char*)nav[i] + HUD_NAV_ACTIVE;
+        seen |= 1 << (4 * i);
+        if (*(unsigned long*)a != g_hud_nav_vptr) continue;
+        seen |= 2 << (4 * i);
+        if (!((int (*)(void*))iba_a(0x08d1ae64UL))(a)) continue;
+        seen |= 4 << (4 * i);
+        if (*(int*)(a + 124)) return 1;
+        state = 0;
+    }
+    if (g_logs && told != seen + 1) {                      /* per navigation: 1 found, 2 recognised, 4 has a value */
+        told = seen + 1;
+        char b[80]; unsigned n = put_str(b, 0, "cluster arrows: BMW's guidance flag, seen="); n = put_hex(b, n, (unsigned long)seen); b[n] = 0; clog(b);
+    }
+    return state;
+}
+/* Once per Connect with CPLSET/arrowtest.on, when the channel is ready and nobody guides: a left arrow with "2" in frame 2 for
+ * 12 s, then a right arrow with "1" in frame 1. Which of them is seen tells which frame this cluster shows. */
+enum { HUD_TEST_MS = 12000 };
+static int g_hud_street_on = 0; static char g_hud_street[64];   /* arrows-street.on; the road sent (never logged) */
+static int g_hud_lanes_on = 0, g_hud_lane_w = 0, g_hud_lane_h = 0; /* lanes.on; BMW's lane drawer's size */
+static unsigned g_hud_lane_sig = 1;                                /* the lanes in the arrow picture */
+static HudAreas g_hud_own, g_hud_frames[2];        /* the frame for the guidance; both as read */
+static int g_hud_test = 0;                         /* 0 none, 1 to do, 2 on */
+static long g_hud_test_at = 0;
+static int g_hud_ltest = 0;                        /* lanes-test.on: the test shows made-up lanes instead */
+enum { HUD_LTEST_MS = 10000, HUD_LTEST_STEPS = 4 };
+/* The lanes test's steps: the arrow, its degrees, and the lanes (left to right: 1 to take, its way). */
+struct HudLtest { int deg, n; signed char take[5]; short way[5]; };
+static const HudLtest g_hud_ltests[HUD_LTEST_STEPS] = {
+    {0, 4, {0, 0, 1, 1, 0}, {0, 0, 0, 0, 0}},          /* straight on: the right two of 4 */
+    {90, 3, {0, 0, 1, 0, 0}, {0, 0, 90, 0, 0}},        /* right turn: the rightmost of 3, bent right */
+    {-90, 5, {1, 1, 0, 0, 0}, {-90, -45, 0, 0, 0}},    /* left turn: the left two of 5 */
+    {45, 4, {0, 0, 0, 1, 0}, {0, 0, 0, 45, 0}},        /* bear right: the rightmost of 4 */
+};
+static long g_hud_first_at = 0;                    /* the first command of this Connect; -1 looked at */
+static void hud_forget() { g_hud_q.n = 0; g_hud_shown = 0; g_hud_kind = -1; g_hud_dist[0] = g_hud_unit[0] = 1; g_hud_dist[1] = g_hud_unit[1] = 0; }
+/* Guidance counts only in a session: after an abrupt end it stays "active", and the worker then never finished, so
+ * Connect said "Closing..." for ever (car tests 19 and 20). An arrow still up or queued is cleared by the ticks. */
+static int hud_needs_tick() {
+    struct cpl_guidance g;
+    int busy = g_cp_busy && g_cp_busy();
+    return g_hud_ok && (g_hud_shown || g_hud_q.n || (busy && (g_hud_test || (cicplay_guidance(&g) && g.active))));
+}
+/* The areas' numbers, from the memory of BMW's navigation (another process): only read, once per Connect, on a thread of
+ * its own. 0 not looked yet, 1 looking, 2 done. The object's place is kept for the next Connect. */
+static volatile int g_hud_look = 0;
+static int g_hud_nav_pid = 0; static unsigned long g_hud_nav_at = 0;
+static int hud_peek(int fd, unsigned long at, void* to, unsigned n) {
+    return lseek(fd, (long)at, 0) == (long)at ? read(fd, to, n) : -1;
+}
+static int hud_open_as(int pid) {
+    char p[32]; unsigned n = put_str(p, 0, "/proc/"); n = put_int(p, n, pid); n = put_str(p, n, "/as"); p[n] = 0;
+    return open(p, 0 /* O_RDONLY */);
+}
+/* The state BMW's navigation keeps of the cluster (what is on show, the display's role): from +2812 on. Its error counters
+ * (+2978...: create, show, switch, text, polygon, bar, add to frame; +2977 how often it set everything up again after more
+ * than four of a kind) tell whether the cluster refused something. */
+static void hud_state_log(const char* when, const unsigned char* o) {
+    {
+        static const char* const k[8] = {" set up again=", " create=", " show=", " switch=", " text=", " polygon=", " bar=", " add="};
+        char t[200]; unsigned n = put_str(t, 0, "cluster arrows: errors BMW counted "); n = put_str(t, n, when); n = put_str(t, n, ":");
+        for (int i = 0; i < 8; ++i) { n = put_str(t, n, k[i]); n = put_int(t, n, o[2977 + i]); }
+        t[n] = 0; clog(t);
+    }
+    for (int at = 2812; at < HUDR_STATE_END; at += 96) {
+        char t[400]; unsigned n = put_str(t, 0, "cluster arrows: BMW's state "); n = put_str(t, n, when); n = put_str(t, n, " +"); n = put_int(t, n, at); t[n++] = ':';
+        int any = 0;
+        for (int k = at; k < at + 96 && k + 4 <= HUDR_STATE_END; k += 4) { unsigned v = hud_word(o + k); t[n++] = ' '; if (v < 100000) n = put_int(t, n, (int)v); else n = put_hex(t, n, v); any |= v != 0; }
+        t[n] = 0; if (any) clog(t);
+    }
+}
+static void* hud_look_thread(void*) {
+    static unsigned char block[16384], o[HUDR_BYTES];
+    static const unsigned char code[8] = {0x86, 0x2f, 0x53, 0x68, 0x96, 0x2f, 0x63, 0x69};   /* at 0x089cda2c: this program, this build */
+    int fd = -1, found = 0; long t0 = mono_ms(); unsigned long read_kb = 0;
+    if (g_hud_nav_pid) {
+        fd = hud_open_as(g_hud_nav_pid);
+        found = fd >= 0 && g_hud_nav_at && hud_peek(fd, g_hud_nav_at, o, sizeof o) == (int)sizeof o && hud_is_renderer(o);
+        if (!found) { if (fd >= 0) close(fd); fd = -1; g_hud_nav_pid = 0; g_hud_nav_at = 0; }
+    }
+    for (int pid = 2; fd < 0 && pid < 128; ++pid) {
+        unsigned char c[8];
+        int f = hud_open_as(pid);
+        if (f < 0) continue;
+        int same = hud_peek(f, 0x089cda2cUL, c, 8) == 8;
+        for (int i = 0; i < 8; ++i) same &= c[i] == code[i];
+        if (same) { fd = f; g_hud_nav_pid = pid; } else close(f);
+    }
+    for (unsigned long at = 0x0a000000UL; fd >= 0 && !found && at < 0x14000000UL;) {
+        int n = hud_peek(fd, at, block, sizeof block);
+        if (n < 4) { at += 4096; continue; }                   /* nothing there */
+        for (int i = 0; i + 4 <= n && !found; i += 4)
+            if (hud_word(block + i) == HUDR_VPTR && hud_peek(fd, at + i, o, sizeof o) == (int)sizeof o && hud_is_renderer(o)) {
+                found = 1; g_hud_nav_at = at + i;
+            }
+        at += n & ~3; read_kb += n >> 10;
+        if (!(read_kb & 255)) { struct timespec ts = {0, 5000000}; nanosleep(&ts, 0); }
+    }
+    int frame = found ? hud_frame_of(o) : 1, own = 0;
+    for (int i = 0; found && i < 2; ++i) {
+        g_hud_frames[i] = g_hud_at; g_hud_frames[i].area = 0;
+        if (hud_areas_from(o, i + 1, &g_hud_frames[i]) && i + 1 == frame) own = 1;
+    }
+    if (found && !own && frame == 2 && g_hud_frames[0].area) { frame = 1; own = 1; }
+    if (own) g_hud_at = g_hud_frames[frame - 1];
+    else { g_hud_ok = 0; clog("cluster arrows: off, the cluster's areas were not found in BMW's navigation"); }
+    unsigned char mid[8] = {0}, size[8] = {0};
+    int middle = fd >= 0 && hud_peek(fd, HUDD_MIDDLE, mid, 8) == 8 && hud_middle_from(mid, &g_hud_at);
+    if (fd >= 0 && hud_peek(fd, HUDD_SIZE, size, 8) == 8 && middle && own && o[HUDR_KIND] == 2) hud_square_from(size, &g_hud_at);
+    for (int i = 0; i < 2; ++i) { g_hud_frames[i].cx = g_hud_at.cx; g_hud_frames[i].cy = g_hud_at.cy; g_hud_frames[i].half = g_hud_at.half; }
+    g_hud_own = g_hud_at;
+    if (found) {
+        int lw = (int)hud_word(o + HUDR_LANE_W), lh = (int)hud_word(o + HUDR_LANE_H);
+        int good = lw >= 16 && lw <= 400 && lh >= 12 && lh <= 400 && g_hud_frames[0].la;
+        g_hud_lane_w = good ? lw : 0; g_hud_lane_h = good ? lh : 0;
+        if (g_logs) {
+            char t[160]; unsigned n = put_str(t, 0, "cluster arrows: lanes: frame 1 areas "); n = put_int(t, n, g_hud_frames[0].la);
+            n = put_str(t, n, "/"); n = put_int(t, n, g_hud_frames[0].lb); n = put_str(t, n, ", BMW's lane drawer "); n = put_int(t, n, lw);
+            n = put_str(t, n, "x"); n = put_int(t, n, lh); n = put_str(t, n, " into area "); n = put_int(t, n, o[HUDR_LANE_INST]);
+            n = put_str(t, n, " (only logged)"); t[n] = 0; clog(t);
+        }
+    }
+    HudAddress bmw = {0, 0, 0, 0};
+    {
+        unsigned char b[HUDT_BYTES]; unsigned long to = found ? hud_word(o + HUDR_DEVICE) : 0;
+        if (to && hud_peek(fd, to + HUDT_VISIBLE, b, HUDT_BYTES) == HUDT_BYTES && (to = hud_connection_of(b)) != 0 &&
+            hud_peek(fd, to, b, HUDC_BYTES) == HUDC_BYTES) hud_address_from(b, &bmw);
+    }
+    g_hud_bmw_at = bmw;
+    if (g_logs) {
+        char t[160]; unsigned n = put_str(t, 0, "cluster arrows: BMW's address known="); n = put_int(t, n, bmw.known);
+        n = put_str(t, n, " device="); n = put_hex(t, n, bmw.device); n = put_str(t, n, " block="); n = put_int(t, n, (int)bmw.block);
+        n = put_str(t, n, "."); n = put_int(t, n, (int)bmw.instance); t[n] = 0; clog(t);
+    }
+    if (g_logs && found) hud_state_log("at Connect", o);
+    if (g_logs) {
+        char t[240]; unsigned n = put_str(t, 0, "cluster arrows: BMW's navigation pid="); n = put_int(t, n, g_hud_nav_pid);
+        n = put_str(t, n, " object="); n = put_hex(t, n, g_hud_nav_at); n = put_str(t, n, " ms="); n = put_int(t, n, (int)(mono_ms() - t0));
+        n = put_str(t, n, " KB="); n = put_int(t, n, (int)read_kb); t[n] = 0; clog(t);
+        if (found) {
+            n = put_str(t, 0, "cluster arrows: BMW's areas kind="); n = put_int(t, n, o[HUDR_KIND]);
+            n = put_str(t, n, " connected="); n = put_int(t, n, (int)hud_word(o + 2848)); n = put_str(t, n, " areas=");
+            for (int k = HUDR_FRAME; k <= 3092 && n < 220; k += 4) { n = put_int(t, n, (int)hud_word(o + k)); t[n++] = ' '; }
+            t[n] = 0; clog(t);
+        }
+        n = put_str(t, 0, own ? "cluster arrows: areas from this cluster:" : "cluster arrows: areas not read:");
+        n = put_str(t, n, " frame="); n = put_int(t, n, HUD_AREA); n = put_str(t, n, " arrow="); n = put_int(t, n, HUD_BUF_A);
+        n = put_str(t, n, "/"); n = put_int(t, n, HUD_BUF_B); n = put_str(t, n, " distance="); n = put_int(t, n, HUD_DIST);
+        n = put_str(t, n, " unit="); n = put_int(t, n, HUD_UNIT); n = put_str(t, n, " instead of frame="); n = put_int(t, n, g_hud_at.other); n = put_str(t, n, " colour="); n = put_int(t, n, g_hud_at.colour);
+        n = put_str(t, n, "; frame 1: area="); n = put_int(t, n, g_hud_frames[0].area); n = put_str(t, n, " street="); n = put_int(t, n, g_hud_frames[0].street); t[n] = 0; clog(t);
+        n = put_str(t, 0, middle ? "cluster arrows: drawn around " : "cluster arrows: drawn, not read, around "); n = put_int(t, n, g_hud_at.cx);
+        n = put_str(t, n, ","); n = put_int(t, n, g_hud_at.cy); n = put_str(t, n, " display="); n = put_int(t, n, (int)hud_word(size));
+        n = put_str(t, n, "x"); n = put_int(t, n, (int)hud_word(size + 4)); t[n] = 0; clog(t);
+    }
+    if (fd >= 0) close(fd);
+    g_hud_look = 2;
+    return 0;
+}
+/* 5 s after the first commands of a Connect, and after the self-test: did BMW's navigation see answers to our commands
+ * (its error counters)? */
+static void* hud_after_thread(void*) {
+    static unsigned char o[HUDR_BYTES];
+    int fd = g_hud_nav_pid && g_hud_nav_at ? hud_open_as(g_hud_nav_pid) : -1;
+    if (fd < 0) return 0;
+    if (hud_peek(fd, g_hud_nav_at, o, sizeof o) == (int)sizeof o && hud_is_renderer(o)) hud_state_log("after ours", o);
+    close(fd);
+    return 0;
+}
+/* ---- when the arrow is up: the owner's on/off (arrows.hidden), and only near the turn (arrows-near.txt) ---- */
+static int g_hud_hidden = 0, g_hud_near_city = 805, g_hud_near_hwy = 3219, g_hud_near_cms = 2012;   /* m, m, cm/s */
+static long g_hud_hidden_at = -100000;
+static int g_hud_near_was = -1;                        /* the last answer, for the log and to keep it steady */
+static int g_hud_near_m = 0;                           /* the distance seen last: a jump up is the next turn */
+/* "0.5" -> 805 (metres from miles). */
+static int miles_m(const char*& s) {
+    while (*s == ' ' || *s == '\t') ++s;
+    int whole = 0, frac = 0, div = 1, any = 0;
+    while (*s >= '0' && *s <= '9') { whole = whole * 10 + (*s++ - '0'); any = 1; }
+    if (*s == '.') { ++s; while (*s >= '0' && *s <= '9') { if (div < 1000) { frac = frac * 10 + (*s - '0'); div *= 10; } ++s; any = 1; } }
+    return any ? (whole * 1609 + frac * 1609 / div) : -1;
+}
+static void hud_near_read() {
+    char b[64]; int fd = open(CPL_ARROWS_NEAR_TXT, 0 /* O_RDONLY */), n = fd >= 0 ? (int)read(fd, b, sizeof b - 1) : -1;
+    if (fd >= 0) close(fd);
+    if (n > 0) {
+        b[n] = 0; const char* s = b;
+        int c = miles_m(s), h = miles_m(s), mph = miles_m(s);
+        if (c > 0) g_hud_near_city = c;
+        if (h > 0) g_hud_near_hwy = h;
+        if (mph > 0) g_hud_near_cms = mph / 1609 * 44704 / 1000;        /* mph -> cm/s (1 mph = 44.704 cm/s) */
+    }
+    char t[120]; unsigned k = put_str(t, 0, "cluster arrows: up within "); k = put_int(t, k, g_hud_near_city); k = put_str(t, k, " m in town, ");
+    k = put_int(t, k, g_hud_near_hwy); k = put_str(t, k, " m above "); k = put_int(t, k, g_hud_near_cms); k = put_str(t, k, " cm/s");
+    k = put_str(t, k, n > 0 ? " (arrows-near.txt)" : " (defaults)"); t[k] = 0; clog(t);
+}
+/* 1: the arrow may be up. Once up for a turn it stays until the turn is passed (a bit more distance does not hide it). */
+static int hud_near(long now, int want) {
+    if (now - g_hud_hidden_at >= 1000) { g_hud_hidden_at = now; g_hud_hidden = file_exists(CPL_ARROWS_HIDDEN); }
+    if (g_hud_hidden) { if (g_hud_near_was != 2) { g_hud_near_was = 2; clog("cluster arrows: switched off by the owner"); } return 0; }
+    char road[64], dd[16]; int tt = 0, ex = 0; unsigned m = 0;
+    int r = g_cp_direction ? g_cp_direction(road, sizeof road, &tt, &ex, &m, dd, sizeof dd) : -1;
+    if (r < 0 || !m) return want;                          /* no distance known: as before */
+    if ((int)m > g_hud_near_m + 150 && g_hud_near_was != 2) g_hud_near_was = -1;   /* the next turn: decided anew */
+    g_hud_near_m = (int)m;
+    int fresh = g_speed_cm_s >= 0 && now - g_speed_ms < 5000;
+    int hwy = !fresh || g_speed_cm_s >= g_hud_near_cms;   /* speed unknown: the longer distance */
+    int limit = hwy ? g_hud_near_hwy : g_hud_near_city;
+    if (g_hud_shown && g_hud_near_was == 1) limit = limit * 5 / 4;   /* up for this turn: a little slack, no flicker */
+    int near = (int)m <= limit;
+    if (near != g_hud_near_was) {
+        g_hud_near_was = near;
+        if (g_logs) {
+            char t[120]; unsigned k = put_str(t, 0, near ? "cluster arrows: turn near, up: " : "cluster arrows: turn far, hidden: ");
+            k = put_int(t, k, (int)m); k = put_str(t, k, " m, speed "); k = put_int(t, k, fresh ? g_speed_cm_s : -1);
+            k = put_str(t, k, " cm/s, limit "); k = put_int(t, k, limit); t[k] = 0; clog(t);
+        }
+    }
+    return near;
+}
+/* The owner's switch: page button or a long push of the wheel. */
+static void hud_toggle(const char* how) {
+    int off = !file_exists(CPL_ARROWS_HIDDEN);
+    if (off) touch(CPL_ARROWS_HIDDEN, 1); else unlink(CPL_ARROWS_HIDDEN);
+    g_hud_hidden = off; g_hud_hidden_at = mono_ms(); g_hud_near_was = -1;
+    clog(off ? "cluster arrows: switched off" : "cluster arrows: switched on"); clog(how);
+}
+static void hud_long_push() {
+    if (g_hud_ok && g_cp_busy && g_cp_busy()) hud_toggle("  by a long push of the steering-wheel scroll wheel");
+}
+/* One hold reaches several button instances at once (car test 20: off, on, on within 20 ms): one switch per 1.5 s. */
+static void hud_phone_hold() {
+    static long last = 0;
+    if (!g_hud_ok || !g_cp_busy || !g_cp_busy() || !g_hold_ready) return;
+    pthread_mutex_lock(g_hold_mtx);
+    long now = mono_ms();
+    int go = !last || (unsigned long)(now - last) >= 1500UL;
+    if (go) last = now;
+    pthread_mutex_unlock(g_hold_mtx);
+    if (go) hud_toggle("  by holding the steering-wheel phone button");
+}
+/* HMI thread, every tick. */
+static void hud_tick(long now) {
+    if (!g_hud_ok || g_hud_look != 2) return;
+    struct cpl_guidance g;
+    int want = cicplay_guidance(&g) && g.active && g_cp_busy && g_cp_busy(), deg = 0;
+    int kind = want ? hud_kind(g.type, g.has_angle, g.angle, g.left_hand, &deg) : HUD_NOTHING;
+    if (kind == HUD_NOTHING) want = 0;
+    const HudAreas* use = &g_hud_own;
+    if (g_hud_frames[0].area && g_hud_street_on && g_hud_frames[0].street)
+        use = &g_hud_frames[0];                            /* the frame with the street */
+    if (want) g_hud_test = 0;                              /* the phone's guidance goes first */
+    if (g_hud_test == 1 && g_cp_busy && g_cp_busy() && !hud_bmw() && hud_proxy()) { g_hud_test = 2; g_hud_test_at = now; clog("cluster arrows: test starts"); }
+    if (g_hud_test == 1 && now - g_hud_test_at > 60000) { g_hud_test = 0; clog("cluster arrows: no test, the channel was not free for a minute"); }
+    if (g_hud_test == 2 && g_hud_ltest) {
+        int step = (int)((now - g_hud_test_at) / HUD_LTEST_MS);
+        if (step >= HUD_LTEST_STEPS) { g_hud_test = 0; clog("cluster arrows: lanes test over"); }
+        else {
+            const HudLtest& t = g_hud_ltests[step];
+            want = 1; kind = HUD_TURN; deg = t.deg; g.type = 0; g.unit = 1;
+            g.distance[0] = (char)('1' + step); g.distance[1] = 0;
+        }
+    } else if (g_hud_test == 2) {
+        int frame = now - g_hud_test_at < HUD_TEST_MS ? 2 : now - g_hud_test_at < 2 * HUD_TEST_MS ? 1 : 0;
+        if (!frame) { g_hud_test = 0; clog("cluster arrows: test over"); if (g_hud_look == 2 && spawn(&hud_after_thread) != 0) clog("cluster arrows: state not read again"); }
+        else if (g_hud_frames[frame - 1].area) {
+            use = &g_hud_frames[frame - 1];
+            want = 1; kind = HUD_TURN; deg = frame == 2 ? -90 : 90; g.type = 0; g.unit = 1;
+            g.distance[0] = (char)('0' + frame); g.distance[1] = 0;
+        }
+    }
+    if (want && g_hud_test != 2) want = hud_near(now, want);   /* the owner's switch, and only near the turn */
+    if (g_hud_at.area != use->area) {                      /* another frame: the one on show goes first */
+        if (g_hud_shown) want = 0;
+        else if (!g_hud_q.n) { g_hud_at = *use; if (g_logs) clog_val("cluster arrows: now in frame area", g_hud_at.area); }
+    }
+    if (!want && !g_hud_shown && !g_hud_q.n) { hud_log(1); return; }
+    static int checked = 0;
+    if (g_logs && !checked) {                              /* once: the channel's state, whatever BMW's guidance says */
+        checked = 1;
+        char* p = (char*)((void* (*)(int))g_hud_code[0].at)(0);
+        char b[120]; unsigned n = put_str(b, 0, "cluster arrows: channel found="); n = put_int(b, n, p != 0);
+        if (p) {
+            int known = *(unsigned long*)p == g_hud_vptr;
+            n = put_str(b, n, " recognised="); n = put_int(b, n, known);
+            if (known) { n = put_str(b, n, " state="); n = put_int(b, n, *(int*)(p + 88)); n = put_str(b, n, " (2 connected) link="); n = put_int(b, n, *(void**)(p + 52) != 0); }
+        }
+        b[n] = 0; clog(b);
+    }
+    int bmw = hud_bmw();
+    if (bmw) { hud_log(bmw > 0 ? 2 : 3); hud_forget(); return; }   /* what is there is BMW's now */
+    char* fn = hud_proxy();
+    if (!fn) { hud_forget(); return; }
+    if (!g_hud_q.n) {                                      /* the last change is out */
+        if (want) {
+            hud_log(0);
+            if (!g_hud_shown) { hud_begin(&g_hud_q); g_hud_shown = 1; g_hud_buf = HUD_BUF_B; g_hud_lane_sig = 1; }
+            HudLane hl[CPL_LANES_MAX]; int nl = 0, take = 0; unsigned sig = 0;
+            if ((g_hud_lanes_on && g_cp_lanes) || (g_hud_test == 2 && g_hud_ltest)) {   /* the lanes, along the bottom of the arrow's picture */
+                struct cpl_lane L[CPL_LANES_MAX];
+                nl = g_hud_test == 2 ? 0 : g_cp_lanes(L, CPL_LANES_MAX);
+                if (g_hud_test == 2 && g_hud_ltest) {
+                    int step = (int)((now - g_hud_test_at) / HUD_LTEST_MS);
+                    const HudLtest& t = g_hud_ltests[step < HUD_LTEST_STEPS ? step : HUD_LTEST_STEPS - 1];
+                    nl = t.n;
+                    for (int i = 0; i < nl; ++i) { L[i].recommended = t.take[i]; L[i].angle = t.way[i]; L[i].has_highlight = t.take[i]; L[i].highlight = t.way[i]; }
+                }
+                if (nl < 0) nl = 0;
+                sig = (unsigned)nl << 24;
+                for (int i = 0; i < nl; ++i) {
+                    hl[i].recommended = L[i].recommended; hl[i].angle = L[i].angle;
+                    hl[i].has_highlight = L[i].has_highlight; hl[i].highlight = L[i].highlight;
+                    take |= (L[i].recommended != 0) << i;
+                    sig = sig * 31u + (unsigned)(L[i].recommended * 7 + hud_lane_deg(L[i].recommended && L[i].has_highlight ? L[i].highlight : L[i].angle) + 200);
+                }
+            }
+            if (kind != g_hud_kind || deg != g_hud_deg || sig != g_hud_lane_sig) {
+                HudPicture d; hud_draw(&d, kind, deg);
+                HudPicture ld; ld.n = 0;
+                if (nl) { HudLanesAt a = hud_lanes_at(); hud_lanes_draw(&ld, hl, nl, a.w, a.h); }
+                g_hud_buf = hud_picture(&g_hud_q, g_hud_buf, &d, &ld); g_hud_kind = kind; g_hud_deg = deg;
+                if (sig != g_hud_lane_sig) {
+                    g_hud_lane_sig = sig;
+                    static int told = 0;
+                    if (g_logs && told < 80) {
+                        ++told; char b[96]; unsigned k = put_str(b, 0, "cluster arrows: lanes "); k = put_int(b, k, nl);
+                        k = put_str(b, k, ", to take (bit 0 = leftmost) "); k = put_hex(b, k, (unsigned)take);
+                        k = put_str(b, k, ", shapes "); k = put_int(b, k, ld.n); b[k] = 0; clog(b);
+                    }
+                }
+                if (g_logs) { clog_val("cluster arrows: maneuver kind of the phone", g.type); clog_val("  its angle (999: none)", g.has_angle ? g.angle : 999); clog_val("  picture", kind); clog_val("  drawn at degrees", deg); }
+            }
+            char s[8]; hud_distance(s, g.distance);
+            if (g.type == 11) s[0] = 0;                    /* "start": the phone gives 0 or a few yards to the road, no turn to count down to */
+            const char* u = s[0] ? hud_unit(g.unit) : "";
+            if (!str_eq(s, g_hud_dist) || !str_eq(u, g_hud_unit)) {        /* both: a new distance takes the unit off the display */
+                hud_text(&g_hud_q, HUD_DIST, s); hud_text(&g_hud_q, HUD_UNIT, u);
+                if (HUD_UNIT) hud_show(&g_hud_q, HUD_UNIT, 1);             /* as BMW's setDistance (0x089cbb18) */
+                copy_str(g_hud_dist, s, sizeof g_hud_dist); copy_str(g_hud_unit, u, sizeof g_hud_unit);
+                static int texts = 0;
+                if (g_logs && texts < 100) { ++texts; char t[80]; unsigned n = put_str(t, 0, "cluster arrows: distance \""); n = put_str(t, n, s); n = put_str(t, n, "\" \""); n = put_str(t, n, u); n = put_str(t, n, "\""); t[n] = 0; clog(t); }
+            }
+            if (g_hud_at.street && g_cp_direction) {   /* the street to turn into, as the phone names it */
+                char road[64], dd[16]; int tt = 0, ex = 0; unsigned mm = 0;
+                if (g_cp_direction(road, sizeof road, &tt, &ex, &mm, dd, sizeof dd) < 0) road[0] = 0;
+                if (g_hud_test == 2) road[0] = 0;
+                if (!str_eq(road, g_hud_street)) {
+                    int chars = hud_text_utf8(&g_hud_q, g_hud_at.street, road);
+                    copy_str(g_hud_street, road, sizeof g_hud_street);
+                    static int told = 0;
+                    if (g_logs && told < 60) { ++told; clog_val("cluster arrows: street name sent, characters", chars); }
+                }
+            }
+        } else {
+            hud_end(&g_hud_q);
+            if (g_hud_near_was != 2) g_hud_near_was = -1;   /* the next turn is told anew */
+            g_hud_lane_sig = 1;
+            g_hud_street[0] = 1; g_hud_street[1] = 0;
+            g_hud_shown = 0; g_hud_kind = -1; g_hud_dist[0] = g_hud_unit[0] = 1; g_hud_dist[1] = g_hud_unit[1] = 0;
+            hud_log(1);
+        }
+    }
+    for (int i = 0; i < HUD_PER_TICK && g_hud_q.n; ++i) {
+        if (!hud_send(fn, &g_hud_q.c[g_hud_q.at])) { clog_val("cluster arrows: not sent, function", g_hud_q.c[g_hud_q.at].fkt); hud_forget(); g_hud_ok = 0; return; }
+        g_hud_q.at = (g_hud_q.at + 1) % HUD_MAX_CMD; --g_hud_q.n;
+        if (!g_hud_first_at) g_hud_first_at = now ? now : 1;
+    }
+    if (g_logs && g_hud_first_at > 0 && now - g_hud_first_at >= 5000) { g_hud_first_at = -1; if (spawn(&hud_after_thread) != 0) clog("cluster arrows: state not read"); }
+    static unsigned told = 0, lines = 0; static long told_at = 0;      /* also when the cluster does not answer */
+    if (g_logs && !g_hud_q.n && lines < 60 && now - told_at >= 2000 && g_hud_sent + g_hud_good + g_hud_bad != told) {
+        told = g_hud_sent + g_hud_good + g_hud_bad; told_at = now; ++lines;
+        char t[160]; unsigned n = put_str(t, 0, "cluster arrows: sent "); n = put_int(t, n, (int)g_hud_sent);
+        n = put_str(t, n, " accepted "); n = put_int(t, n, (int)g_hud_good); n = put_str(t, n, " refused "); n = put_int(t, n, (int)g_hud_bad);
+        n = put_str(t, n, " area kept "); n = put_int(t, n, (int)g_hud_kept); n = put_str(t, n, " lost "); n = put_int(t, n, (int)g_hud_lost);
+        if (g_hud_bad) { n = put_str(t, n, " last function "); n = put_hex(t, n, g_hud_bad_fkt); n = put_str(t, n, " op "); n = put_int(t, n, (int)g_hud_bad_op); }
+        t[n] = 0; clog(t);
+    }
+}
+static void hud_install(void* self) {
+    g_hud_why = -1;
+    if (!self || !file_exists(CPL_ARROWS_ON)) { g_hud_ok = 0; clog("cluster arrows: off (no arrows.on)"); return; }
+    /* No version name is asked for: the code itself is compared. HmiMain's code is between _btext and _fini, so nothing
+     * outside of this program is read in a build where it is elsewhere. */
+    unsigned long* vt = (unsigned long*)dlsym(self, "_ZTV16CPxyHUD_Terminal");
+    unsigned long* nt = (unsigned long*)dlsym(self, "_ZTVN14CPxyNavigation18CRG_GuidanceActiveE");
+    unsigned long* gt = (unsigned long*)dlsym(self, "_ZTV14CSvcPlatformHB");
+    unsigned long lo = (unsigned long)dlsym(self, "_btext"), hi = (unsigned long)dlsym(self, "_fini");
+    /* The table of the build that runs: 1123S if its gateway is there, else 1123B's (whose fingerprints then decide). */
+    if (!g_hud_slot && !g_hud_gate_slot) {
+        int s = gt && lo && hud_code_in(kHudCode1123S[9].at, kHudCode1123S[9].bytes, lo, hi) &&
+                hud_fnv((const unsigned char*)kHudCode1123S[9].at, kHudCode1123S[9].bytes) == kHudCode1123S[9].fnv;
+        g_hud_code = s ? kHudCode1123S : kHudCode1123B; g_hud_unknown_fn = s ? 0x08d0dd28UL : 0x08d0c960UL;
+        clog(s ? "cluster arrows: the code of B1107-501-1123S" : "cluster arrows: the code of B1107-501-1123B, if it matches");
+    }
+    int ok = vt && nt && gt && lo && hi > lo && (g_hud_slot || vt[11] == g_hud_unknown_fn) && (g_hud_gate_slot || gt[18] == g_hud_code[9].at);
+    for (unsigned i = 0; ok && i < IBA_N(kHudCode1123B); ++i)
+        ok = hud_code_in(g_hud_code[i].at, g_hud_code[i].bytes, lo, hi) &&
+             hud_fnv((const unsigned char*)g_hud_code[i].at, g_hud_code[i].bytes) == g_hud_code[i].fnv;
+    ok = ok && hud_code_in(iba_a(0x08d1ae64UL), 4, lo, hi);
+    if (ok && !g_hud_slot) { g_hud_orig = vt[11]; g_hud_slot = vt + 11; *g_hud_slot = (unsigned long)&cpl_hud_unknown; }
+    if (ok && !g_hud_gate_slot) { g_hud_gate_orig = gt[18]; g_hud_gate_slot = gt + 18; *g_hud_gate_slot = (unsigned long)&cpl_hud_gate; }
+    if (ok) { g_hud_vptr = (unsigned long)(vt + 2); g_hud_nav_vptr = (unsigned long)(nt + 2); }
+    g_hud_ok = ok; g_hud_logged = 0; g_hud_first_at = 0;
+    clog_val("cluster arrows ready", ok);
+    g_hud_ltest = 0;   /* release: lanes untested */
+    if (ok) clog_val("cluster arrows: lanes test (lanes-test.on)", g_hud_ltest);
+    g_hud_test = ok && (file_exists(CPL_ARROWS_TEST_ON) || g_hud_ltest);
+    g_hud_street_on = ok && file_exists(CPL_ARROWS_STREET_ON); g_hud_street[0] = 1; g_hud_street[1] = 0;
+    g_hud_lanes_on = 0;   /* release: lanes untested */ g_hud_lane_sig = 1;
+    if (ok) { hud_near_read(); g_hud_near_was = -1; g_hud_hidden_at = -100000; }
+    if (ok) clog_val("cluster arrows: lanes (lanes.on)", g_hud_lanes_on);
+    if (ok) clog_val("cluster arrows: street names (arrows-street.on)", g_hud_street_on);
+    g_hud_test_at = mono_ms();
+    if (g_hud_own.area) g_hud_at = g_hud_own; else g_hud_own = g_hud_at;
+    if (ok && g_hud_look != 1) { g_hud_look = 1; if (spawn(&hud_look_thread) != 0) g_hud_look = 2; }
+}
+/* Session end: the phone's guidance is over (cicplay), one more tick takes the arrow away. The wrapped entry stays: answers
+ * may still come, and it only counts. */
+static void hud_restore() { if (g_hud_shown || g_hud_q.n) hmi_post(JOB_VOICE); }
+
 /* ---- steering-wheel single-button hooks (CPTTButton1 + CTelephoneButton) ----
  * Both proxies share the same SH4 handler layout (ptt_scan.h, no build table):
  *   valid(this,0) -> decode(msg, this+124, 3) -> valid(this,1) -> notify(this+80, this) -> notify(this+112, this)
@@ -2947,12 +4905,26 @@ struct MflBtnState {
     int held_btn_p1;     /* AP_BUTTON_* + 1 sent down, 0 = none */
     int cic_home_armed;  /* fire CIC Home on release */
     int cic_down;        /* last value the original handler decoded (stock CIC) */
+    unsigned long down_ms;   /* when it went down with no call: held 1.5 s, the phone button switches the arrows */
+    unsigned long ring_ms;   /* when it went down while a call rang: let go before 1.5 s accepts, later declines */
 };
+enum { CPL_TEL_HOLD_MS = 1500 };
 static const char kPttVtable[] = "_ZTVN22CPxyControlElementsMFL11CPTTButton1E";
 static const char kTelVtable[] = "_ZTVN22CPxyControlElementsMFL16CTelephoneButtonE";
 static MflBtnState g_ptt;
 static MflBtnState g_tel;
 static int tel_call_state() { return g_cp_call_state ? g_cp_call_state() : CPL_CALL_IDLE; }
+static void hud_phone_hold();
+/* The steering phone button held 1.5 s or more with no call, whoever had it (car test 19: the wheel's long push never
+ * reached us). */
+static void tel_hold_check(MflBtnState* st, int v) {
+    if (st != &g_tel) return;
+    unsigned long now = (unsigned long)mono_ms();
+    if (v == 1) { st->down_ms = tel_call_state() == CPL_CALL_IDLE ? (now | 1UL) : 0; return; }
+    if (v == 0 && st->down_ms && now - st->down_ms >= (unsigned long)CPL_TEL_HOLD_MS && tel_call_state() == CPL_CALL_IDLE)
+        hud_phone_hold();
+    st->down_ms = 0;
+}
 static int tui_code_ptr(unsigned long a) {
 #ifdef __SH__
     if (a & 1UL) return 0;
@@ -2967,7 +4939,8 @@ static int btn_act_ready(int act) {
     if (!g_cp_input) return 0;
     if (act == CPL_ACT_SIRI) return voice_lib() && voice_session() && (g_live_disp || g_v.st != V_IDLE);
     if (!g_cp_busy || !g_cp_busy()) return 0;
-    if (act == CPL_ACT_CALL) return tel_call_state() != CPL_CALL_IDLE || (g_live_disp && !g_cam);
+    if (act == CPL_ACT_CALL) return tel_call_state() != CPL_CALL_IDLE || (g_live_disp && !g_cam)
+                                    || (g_cp_calls && g_cp_calls(-1) > 0 && !g_cam);   /* the recent calls in the cluster */
     if (act == CPL_ACT_CALL_ONLY) return tel_call_state() != CPL_CALL_IDLE;
     if (act == CPL_ACT_CALL_ACCEPT || act == CPL_ACT_CALL_END || act == CPL_ACT_MUTE)
         return tel_call_state() != CPL_CALL_IDLE || (g_live_disp && !g_cam);
@@ -2996,6 +4969,14 @@ static void mfl_btn_release_held(MflBtnState* st, const char* tag, const char* w
         n = put_str(b, n, why); n = put_str(b, n, "), rc"); b[n] = 0; clog_val(b, rc);
     }
 }
+/* The phone button, no call: the wheel list shows the phone's recent calls for a while (calls-list.on); the wheel moves the
+ * mark, a push calls the marked one, the back arrow or 8 s without a step gives the songs back. */
+static void calls_list_open() {
+    if (!g_cp_calls) return;
+    int n = g_cp_calls(1);
+    g_calls_shown = n > 0;
+    if (n > 0) { g_ki_list.on = 0; clog_val("recent calls: in the wheel list, entries", n); }
+}
 static void mfl_btn_press(MflBtnState* st, int btn_id, const char* tag) {
     int act = (int)btn_cfg()->action[btn_id];
     st->swallowed = 1;
@@ -3011,12 +4992,14 @@ static void mfl_btn_press(MflBtnState* st, int btn_id, const char* tag) {
             if (rc == 0) st->held_btn_p1 = AP_BUTTON_CALL_END + 1;
             clog_btn_action(tag, "call_end", "down", rc);
         } else if (cs == CPL_CALL_RINGING) {
-            int rc = g_cp_input(CICPLAY_IN_BUTTON, AP_BUTTON_CALL_ACCEPT, 1);
-            if (rc == 0) st->held_btn_p1 = AP_BUTTON_CALL_ACCEPT + 1;
-            clog_btn_action(tag, "call_accept", "down", rc);
+            st->ring_ms = (unsigned long)mono_ms() | 1UL;  /* car test 22: let go soon accepts, held 1.5 s declines */
+            clog_btn_action(tag, "call ringing", "down (let go: accept, hold 1.5 s: decline)", 0);
         } else if (act == CPL_ACT_CALL) {
-            int rc = g_cp_input(CICPLAY_IN_REQUEST_UI, CPL_UI_PHONE, 0);
-            clog_btn_action(tag, "phone", "", rc);
+            if (g_live_disp) {                             /* CarPlay on the screen: its phone app too */
+                int rc = g_cp_input(CICPLAY_IN_REQUEST_UI, CPL_UI_PHONE, 0);
+                clog_btn_action(tag, "phone", "", rc);
+            }
+            calls_list_open();
         }
         return;
     }
@@ -3037,6 +5020,14 @@ static void mfl_btn_press(MflBtnState* st, int btn_id, const char* tag) {
     }
 }
 static void mfl_btn_up(MflBtnState* st, const char* tag) {
+    if (st->ring_ms) {
+        int decline = (unsigned long)mono_ms() - st->ring_ms >= (unsigned long)CPL_TEL_HOLD_MS;
+        int btn = decline ? AP_BUTTON_CALL_END : AP_BUTTON_CALL_ACCEPT;
+        st->ring_ms = 0;
+        int rc = g_cp_input ? g_cp_input(CICPLAY_IN_BUTTON, btn, 1) : -1;
+        if (g_cp_input) g_cp_input(CICPLAY_IN_BUTTON, btn, 0);
+        clog_btn_action(tag, decline ? "call_decline (held)" : "call_accept", "up", rc);
+    }
     int do_cic_home = st->cic_home_armed;
     mfl_btn_release_held(st, tag, "key up");
     if (do_cic_home) {
@@ -3052,7 +5043,7 @@ static int mfl_btn_hook(MflBtnState* st, int btn_id, const char* tag, const char
         int rc = ((MsgHandler)b->handler)(self, msg);
         if (status) {
             int v = *((const unsigned char*)self + 124);
-            if (v != st->cic_down) { st->cic_down = v; clog_val(cic_tag, v); }
+            if (v != st->cic_down) { st->cic_down = v; clog_val(cic_tag, v); tel_hold_check(st, v); }
         }
         return rc;
     }
@@ -3062,6 +5053,7 @@ static int mfl_btn_hook(MflBtnState* st, int btn_id, const char* tag, const char
     if (!((Decode)b->f.decode)(msg, (char*)self + 124, 3)) return 0;   /* as the original */
     ((Valid)b->f.valid)(self, 1);
     int v = *((const unsigned char*)self + 124);
+    if (v == 0 || (v == 1 && !st->swallowed)) tel_hold_check(st, v);
     if (v == 1 && !st->swallowed) {
         mfl_btn_press(st, btn_id, tag);
     } else if (v == 0 && st->swallowed) {
@@ -3291,6 +5283,7 @@ static int tui_key_hook(void* self, unsigned key, int pressed, int is_long, int*
         sl.swallowed = 1;
         int rc = g_cp_input(CICPLAY_IN_REQUEST_UI, CPL_UI_PHONE, 0);
         clog_btn_action(bname, "phone", "", rc);
+        calls_list_open();
         return 1;
     }
     int ui_id = btn_action_ui(act);
@@ -3598,6 +5591,7 @@ static int pos_hook(void* self, void* msg) {
     return rc;
 }
 static int gps_hook(void* self, void* msg) {
+    if (self) g_nav_obj = (char*)self - 0x1b28;
     const GpsRawBuild* b = g_gps_b;
     int rc = ((MsgHandler)b->handler)(self, msg);
     if (rc == 1 && self && msg && *((const unsigned char*)msg + 8) == 0x0c) {
@@ -3764,12 +5758,74 @@ static void gps_restore() {
     g_loc_sent.onloc_ms = 0;
     if (g_gps_mtx_ready) pthread_mutex_unlock(g_gps_mtx);
 }
+/* The volume, to learn it for a volume display later. Only watched, never taken (BMW gets every message as before), with logs
+ * on, 300 lines a session at most. Car test 21: the knob and wheel button proxies (0, 1) never got a message. 2027.1.17 adds
+ * the audio master's volume properties (2, 3): the level itself, if HmiMain is told of it (slot 8 as dark mode's properties).
+ * Each line: the message's block, function, operation, length and first bytes, and the property's bytes from +120, only
+ * when something changed. */
+static const char* const kVolVt[4] = {"_ZTVN17CPxyCECenterStack20CAudioVolumeButtonCSE", "_ZTVN22CPxyControlElementsMFL18CAudioVolumeButtonE",
+                                      "_ZTVN15CPxyAudioMaster13CVolumeActualE", "_ZTVN15CPxyAudioMaster12CAMGenVolumeE"};
+static const char* const kVolName[4] = {"VOLUME knob: ", "VOLUME wheel +/-: ", "VOLUME actual: ", "VOLUME gen: "};
+static unsigned long* g_vol_slot[4]; static unsigned long g_vol_orig[4];
+static int g_vol_logged = 0;
+static int vol_watch(int k, void* self, void* msg) {
+    int rc = ((MsgHandler)g_vol_orig[k])(self, msg);
+    if (!g_logs || g_vol_logged >= 300 || !msg) return rc;
+    unsigned long m = (unsigned long)msg;
+    unsigned fb = cw_u8(m + 4), fn = cw_u16(m + 6), op = cw_u8(m + 8), len = cw_u32(m + 24);
+    unsigned long data = cw_u32(m + 16);
+    unsigned char d[8], v[16]; unsigned dn = 0, i;
+    if (len && len < 4096 && cw_ptr_ok(data & ~3UL)) for (dn = 0; dn < 8 && dn < len; ++dn) d[dn] = cw_u8(data + dn);
+    for (i = 0; i < 16; ++i) v[i] = cw_u8((unsigned long)self + 120 + i);
+    static unsigned char last[4][26]; static int have[4];
+    unsigned char now[26]; now[0] = (unsigned char)op; now[1] = (unsigned char)dn;
+    for (i = 0; i < 8; ++i) now[2 + i] = i < dn ? d[i] : 0;
+    for (i = 0; i < 16; ++i) now[10 + i] = v[i];
+    int same = have[k];
+    for (i = 0; same && i < 26; ++i) same = last[k][i] == now[i];
+    if (same) return rc;
+    have[k] = 1; for (i = 0; i < 26; ++i) last[k][i] = now[i];
+    char t[200]; unsigned n = put_str(t, 0, kVolName[k]);
+    n = cw_put(t, n, "block 0x", fb, 2); n = cw_put(t, n, " fn 0x", fn, 3); n = cw_put(t, n, " op ", op, 1);
+    n = put_str(t, n, " len "); n = put_int(t, n, (int)len); n = put_str(t, n, ":");
+    for (i = 0; i < dn; ++i) n = cw_put(t, n, " ", d[i], 2);
+    n = put_str(t, n, " | +120:");
+    for (i = 0; i < 16; ++i) n = cw_put(t, n, " ", v[i], 2);
+    t[n] = 0; clog(t);
+    ++g_vol_logged;
+    return rc;
+}
+static int vol_watch_0(void* self, void* msg) { return vol_watch(0, self, msg); }
+static int vol_watch_1(void* self, void* msg) { return vol_watch(1, self, msg); }
+static int vol_watch_2(void* self, void* msg) { return vol_watch(2, self, msg); }
+static int vol_watch_3(void* self, void* msg) { return vol_watch(3, self, msg); }
+static const MsgHandler kVolHook[4] = {&vol_watch_0, &vol_watch_1, &vol_watch_2, &vol_watch_3};
+static void vol_install(void* self) {
+    g_vol_logged = 0;
+    for (int k = 0; k < 4; ++k) {
+        if (g_vol_slot[k] || !self) continue;
+        unsigned long* vt = (unsigned long*)dlsym(self, kVolVt[k]);
+        unsigned long* slot = vt ? vt + 8 : 0;             /* vtable symbol + 32 bytes, as the other buttons */
+        unsigned long h = slot ? *slot : 0;
+        char t[80]; unsigned n = put_str(t, 0, kVolName[k]);
+        if (!tui_code_ptr(h)) { n = put_str(t, n, "no handler, not watched"); t[n] = 0; clog(t); continue; }
+        g_vol_orig[k] = h; g_vol_slot[k] = slot; *slot = (unsigned long)kVolHook[k];
+        n = put_str(t, n, "watched (log only)"); t[n] = 0; clog(t);
+    }
+}
+static void vol_restore() {
+    for (int k = 0; k < 4; ++k) {
+        if (g_vol_slot[k] && *g_vol_slot[k] == (unsigned long)kVolHook[k]) *g_vol_slot[k] = g_vol_orig[k];
+        g_vol_slot[k] = 0;
+    }
+}
 static void keys_install() {
     buttons_load();
     void* self = dlopen(0, 2);
     tui_key_install(self);                                 /* needs no HmiMain profile; resolves appmgr first */
     ptt_install(self);                                     /* needs no HmiMain profile */
     tel_install(self);                                     /* needs no HmiMain profile */
+    (void)vol_install;   /* release: the volume level watch (log only, never called) stays out */
     if (!iba_profile_select()) { clog("keys: HmiMain not supported, no skip-key hook"); return; }
     if (!g_keys_xlat) {                                    /* this HmiMain build, once */
         for (int k = 0; k < 2; ++k) { g_kh[k].orig = iba_a(g_kh[k].orig); g_kh[k].getter = iba_a(g_kh[k].getter); }
@@ -3793,6 +5849,9 @@ static void keys_install() {
         clog_val(k ? "keys panel hook" : "keys mfl hook", ok ? 1 : slot ? (int)*slot : 0);
     }
     roller_install(self);
+    dark_install(self);
+    ki_install(self);
+    hud_install(self);
     tuiv_install(self);
     gps_install(self);
 }
@@ -3808,8 +5867,12 @@ static void keys_restore() {
     if (g_key_held && g_cp_input) { g_cp_input(CICPLAY_IN_BUTTON, g_key_held - 1, 0); }
     g_key_held = 0;
     roller_restore();
+    dark_restore();
+    ki_restore();
+    hud_restore();
     ptt_restore();
     tel_restore();
+    vol_restore();
     tui_key_restore();
     tuiv_restore();
     gps_restore();
@@ -3836,7 +5899,7 @@ static void keys_restore() {
  *    the Auto-open button is pressed (a phone that fails every time would otherwise
  *    be retried at each re-enumeration). */
 static void ao_trigger() {
-    if (g_cp_polling || auto_busy_control()) return;
+    if (g_cp_polling || (auto_busy_control() && auto_stopping())) return;
     int other = foreign_live();
     if (other) { clog_val("auto-open: a cicaalive that is not ours runs, not starting; pid", other); return; }
     if (!touch(CPL_AUTO_MARK, 1)) { clog("auto-open: cannot write the marker, not starting"); return; }
@@ -3858,10 +5921,14 @@ static void hmi_ao_loop(volatile int* quit_flag) {
     if (g_ao_crash) clog("auto-open: autostart.run left by an unfinished automatic start -> off");
     int watching = 0, pending = 0, last = 0, waiting = 0;
     long armed = 0, tried = 0;
+    /* The wireless adapter's return: the USB watch kept up for it when auto-open has none (car test 20: auto-open off,
+     * so nothing saw the adapter come back). dw_arr: arrivals when it began; dw_ms: the last change seen. */
+    int dwatch = 0, dw_arr = 0, dw_seen = 0; long dw_ms = 0;
     while (!(*quit_flag) && g_app) {
         int st = ao_eval();
         int usb = file_exists(CPL_IO_USB);
         if (!usb) g_ao_usb_tries = 0;                      /* io-usb's next start counts anew */
+        if (dwatch && st == AO_ON) { dwatch = 0; watching = 1; armed = mono_ms(); last = g_cp_arrivals(); pending = 0; }   /* auto-open takes it over */
         if (st == AO_ON && !watching && !g_ao_lib_failed && !g_cp_polling && usb &&
             (!g_ao_usb_tries || (unsigned long)(mono_ms() - tried) >= (unsigned long)CPL_AUTO_USB_RETRY_MS)) {
             if (!load_lib(0) || !g_cp_watch_start) { g_ao_lib_failed = 1; clog("auto-open: libcicplay not usable"); }
@@ -3898,6 +5965,24 @@ static void hmi_ao_loop(volatile int* quit_flag) {
                 }
             }
         }
+        /* The wireless adapter back after it was pulled out: connect again once it has been there, unchanged, 6 s (it
+         * re-enumerates while it starts). */
+        if (g_dongle_again && !watching && !dwatch && !g_cp_polling && g_cp_watch_start && g_cp_arrivals) {
+            if (g_cp_watch_start() == 0) { dwatch = 1; dw_arr = g_cp_arrivals(); dw_seen = 0; dw_ms = mono_ms(); clog("wireless adapter: watching for its return"); }
+            else { g_dongle_again = 0; clog("wireless adapter: no USB watch, press Connect"); }
+        }
+        if (g_dongle_again && !g_cp_polling && !g_ao_running) {
+            long now = mono_ms();
+            int arr = g_cp_arrivals ? g_cp_arrivals() : 0, here = g_cp_present();
+            if (arr != dw_arr) { dw_arr = arr; dw_seen = 1; dw_ms = now; clog_val("wireless adapter: plugged in, arrivals", arr); }
+            if ((unsigned long)(now - g_dongle_again_ms) > (unsigned long)CPL_DONGLE_AGAIN_MS) { g_dongle_again = 0; clog("wireless adapter: not back in 10 min, press Connect"); }
+            else if (!here) { if (g_dongle_again == 1) { g_dongle_again = 2; clog("wireless adapter: gone"); } dw_ms = now; }
+            else if ((dw_seen || g_dongle_again == 2) && (unsigned long)(now - dw_ms) >= 6000UL) {
+                ao_trigger();
+                if (g_ao_running) { g_dongle_again = 0; clog("wireless adapter back: connecting again"); }
+            }
+        }
+        if (dwatch && !g_dongle_again && !g_cp_polling && !g_ao_running) { g_cp_watch_stop(); dwatch = 0; }
         /* After a USB hang. Tried each second while the old picture is still closing, then given up. */
         if (g_usb_again && !g_cp_polling && !g_ao_running) {
             unsigned long since = (unsigned long)(mono_ms() - g_usb_again_ms);
@@ -3917,7 +6002,7 @@ static void hmi_on_connect(void* app) {
     do_connect(app, 0);
 }
 static void hmi_on_disconnect(void* app) {
-    g_bye = 1; g_usb_again = 0;
+    g_bye = 1; g_usb_again = 0; g_dongle_again = 0;
     if (g_cp_busy && g_cp_busy() && g_cp_input) { g_cp_input(CICPLAY_IN_BYEBYE, 0, 0); clog("Disconnect pressed"); }
     else if (!g_cp_polling) close_retry(app);
 }
@@ -3943,6 +6028,103 @@ static void hmi_on_logs(void* app, int on) {
 static void hmi_on_page_open(void* app) {
     status_line(app);
 }
+/* ---- "Phones" pages: the list in the order the phones are called (bt_stack.c), and one phone. HMI thread only. ---- */
+static bt_phone g_ph[CPL_PHONE_ROWS];
+static int g_ph_n;              /* how many of g_ph are phones */
+static char g_ph_mac[18];       /* the phone whose page is open */
+static int g_ph_sure;           /* "Remove" pressed once */
+static const char* g_ph_note;   /* stays on the list's line until the list is opened anew */
+
+#define PHONE_TEXT_MAX (BT_PHONE_NAME + 64)   /* a name and the texts around it */
+static int phone_same(const char* a, const char* b) { while (*a && *a == *b) { ++a; ++b; } return *a == *b; }
+static unsigned put_phone(char* t, unsigned n, const bt_phone& p) {
+    if (p.name[0]) return put_str(t, n, p.name);
+    n = put_str(t, n, CPL_MSG_PHONE_NONAME);
+    t[n++] = p.mac[12]; t[n++] = p.mac[13]; t[n++] = p.mac[15]; t[n++] = p.mac[16];
+    return n;
+}
+static void phones_show(void* app, const char* line) {
+    int all = bt_phones_list(CPL_STATE_DIR, g_ph, CPL_PHONE_ROWS), last = 1;
+    g_ph_n = all < CPL_PHONE_ROWS ? all : CPL_PHONE_ROWS;
+    for (int i = 0; i < CPL_PHONE_ROWS; ++i) {
+        char t[PHONE_TEXT_MAX]; unsigned n;
+        if (i >= g_ph_n) { ui(app, MODEL_PHONE_ROW + i, CPL_MSG_PHONE_FREE); continue; }
+        const bt_phone& p = g_ph[i];
+        n = put_phone(t, 0, p);
+        n = put_str(t, n, p.main ? CPL_MSG_PHONE_IS_MAIN : p.used && last ? CPL_MSG_PHONE_IS_LAST : "");
+        n = put_str(t, n, p.here ? CPL_MSG_PHONE_HERE : "");
+        t[n] = 0;
+        if (!p.main) last = 0;
+        ui(app, MODEL_PHONE_ROW + i, t);
+    }
+    if (line) g_ph_note = line;
+    ui(app, MODEL_PHONES_LINE, g_ph_note ? g_ph_note : !all ? CPL_MSG_PHONES_NONE : all > CPL_PHONE_ROWS ? CPL_MSG_PHONES_MORE
+                                                                                           : CPL_MSG_PHONES_ORDER);
+}
+static const bt_phone* phone_chosen() {
+    int all = bt_phones_list(CPL_STATE_DIR, g_ph, CPL_PHONE_ROWS);
+    g_ph_n = all < CPL_PHONE_ROWS ? all : CPL_PHONE_ROWS;
+    for (int i = 0; i < g_ph_n; ++i) if (phone_same(g_ph[i].mac, g_ph_mac)) return &g_ph[i];
+    return 0;
+}
+static void phone_show(void* app, const char* line) {
+    char t[PHONE_TEXT_MAX];
+    const bt_phone* p = phone_chosen();
+    if (!p) return;
+    t[put_phone(t, put_str(t, 0, CPL_MSG_PHONE_CONNECT), *p)] = 0;
+    ui(app, MODEL_PHONE_CONNECT, t);
+    ui(app, MODEL_PHONE_MAIN, p->main ? CPL_MSG_PHONE_MAIN_YES : CPL_MSG_PHONE_MAIN_NO);
+    ui(app, MODEL_PHONE_REMOVE, g_ph_sure ? CPL_MSG_PHONE_REMOVE_SURE : CPL_MSG_PHONE_REMOVE);
+    ui(app, MODEL_PHONE_LINE, line);
+}
+static void hmi_on_phones(void* app, int what) {
+    if (!app) return;
+    if (what >= CPL_PHONE_ROW) {
+        int i = what - CPL_PHONE_ROW;
+        if (i >= g_ph_n) return;      /* a free row */
+        g_ph_mac[put_str(g_ph_mac, 0, g_ph[i].mac)] = 0;
+        g_ph_sure = 0;
+        phone_show(app, "");
+        host_trigger(app, EVENT_PHONE);
+        return;
+    }
+    if (what == CPL_PHONES_SHOW || what == CPL_PHONES_OPEN) {
+        if (what == CPL_PHONES_OPEN) g_ph_note = 0;
+        phones_show(app, 0);
+        if (what == CPL_PHONES_OPEN) host_trigger(app, EVENT_PHONES);
+        return;
+    }
+    if (what == CPL_PHONES_ADD) {
+        if (bt_phones_ask(0) != 0) { phones_show(app, CPL_MSG_PHONE_DISCONNECT_FIRST); return; }
+        clog("phones: add");
+        phones_show(app, CPL_MSG_PHONES_ADDING);
+        do_connect(app, 0);
+        return;
+    }
+    if (what == CPL_PHONE_SHOW) { phone_show(app, ""); return; }
+    const bt_phone* p = phone_chosen();
+    if (!p) return;
+    if (what != CPL_PHONE_REMOVE) g_ph_sure = 0;
+    if (what == CPL_PHONE_MAIN) {
+        int ok = bt_phones_set_main(CPL_STATE_DIR, g_ph_mac, !p->main) == 0;
+        clog_val("phones: main phone changed, saved", ok);
+        phone_show(app, ok ? "" : CPL_MSG_PHONE_NOT_SAVED);
+    } else if (what == CPL_PHONE_CONNECT) {
+        if (p->here) { phone_show(app, CPL_MSG_PHONE_HERE_ALREADY); return; }
+        if (bt_phones_ask(g_ph_mac) != 0) { phone_show(app, CPL_MSG_PHONE_DISCONNECT_FIRST); return; }
+        clog("phones: connect now");
+        do_connect(app, 0);
+        host_trigger(app, EVENT_MAIN);
+    } else if (what == CPL_PHONE_REMOVE) {
+        if (p->here) { phone_show(app, CPL_MSG_PHONE_DISCONNECT_FIRST); return; }
+        if (!g_ph_sure) { g_ph_sure = 1; phone_show(app, ""); return; }
+        g_ph_sure = 0;
+        int ok = bt_phones_remove(CPL_STATE_DIR, g_ph_mac) == 0;
+        clog_val("phones: one removed, saved", ok);
+        phones_show(app, ok ? CPL_MSG_PHONE_REMOVED : CPL_MSG_PHONE_NOT_SAVED);
+        host_trigger(app, EVENT_PHONES);
+    }
+}
 static void hmi_on_keys(const unsigned* values, unsigned valid) {
     key_event(0, values, valid);
 }
@@ -3956,6 +6138,8 @@ static void hmi_destroy() {
     keys_restore();
     tilt_release("plugin destroyed");
     tui_keys_release("plugin destroyed");
+    cluster_draw_leave();
+    cluster_rec_stop("CLUSTER rec: the plugin goes");
     auto_runtime_shutdown();
     /* As with 0x80, no connection request is sent from destroy (its answer would come
        to a listener target that is destroyed below). */
@@ -3988,6 +6172,8 @@ static const cpl_hmi_ops kHmiOps = {
     &hmi_on_auto,
     &hmi_on_logs,
     &hmi_on_page_open,
+    &hmi_on_dark,
+    &hmi_on_phones,
     &hmi_on_keys,
     &hmi_on_focus,
     &hmi_on_visible,

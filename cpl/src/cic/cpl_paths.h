@@ -11,7 +11,7 @@
  * CPPlugin), sent to the phone as the accessory's firmware version, written to
  * the stick's VERSION by cpl/tools/build.py (the installer's first line). Set
  * it for every stick. */
-#define CPL_VERSION "2026.12.15"
+#define CPL_VERSION "2027.1.20"
 #define CPL_DIR                                                                \
   "/mnt/hbdebug/cpl" /* HDD: binaries + MFi identity (installer) */
 #define CPL_LOGS_ON CPL_DIR "/logs.on" /* exists = logging enabled */
@@ -123,6 +123,8 @@
  * when it arms, a crash happened during an automatic start and auto-open stays
  * off until the Auto-open button is pressed. */
 #define CPL_AUTO_OFF CPL_DIR "/autostart.off"
+#define CPL_DARK_TXT CPL_DIR "/dark.txt" /* the choice made on the "Dark mode" page (dark_mode.h); none: with the lights on */
+#define CPL_QUEUE_ON CPL_DIR "/queue.on" /* exists = the phone is asked for its playback queue (mfl_wheel=list) */
 #define CPL_AUTO_MARK CPL_DIR "/autostart.run"
 #define CPL_AUTO_DELAY_S                                                       \
   20 /* watcher armed at the earliest this long after plugin create */
@@ -163,6 +165,10 @@
  * lead stays latencyMs - CPL_HOLD_OUT_MS so the hold covers Wi-Fi jitter. */
 #define CPL_DRA300_PUSH CPL_DIR "/dra300.push"
 #define CPL_DRA300_MS_TXT CPL_DIR "/dra300_ms.txt"
+/* Wired CarPlay: the current the CIC tells the iPhone it may draw (iAP2 PowerSourceUpdate), mA 0..2100; 0 = none, as
+ * before (the iPhone then stops charging). Default 500, as upstream pull request 46 found. */
+#define CPL_CHARGE_TXT CPL_DIR "/charge.txt"
+#define CPL_CHARGE_MA 500
 #define CPL_DRA300_MS 300
 #define CPL_DRA300_PACKS_TXT CPL_DIR "/dra300_packs.txt"
 #define CPL_DRA300_PACKS 16
@@ -277,6 +283,41 @@
  * beside CarPlay (airplay/ap_mirror.h). Its picture goes over CarPlay's while it streams. Read at Connect. */
 #define CPL_MIRROR_ON CPL_DIR "/mirror.on"
 
+/* Test switch: with lanes.on CarPlay is asked for lane guidance (0x5204). It changes what the CIC declares to the phone,
+ * so it is off unless the stick carries it: if CarPlay stops connecting, remove it. Read at Connect. */
+#define CPL_LANES_ON CPL_DIR "/lanes.on"
+/* exists = the phone's recent calls in the steering-wheel list: the phone button, then the wheel; a push calls. */
+#define CPL_CALLS_LIST_ON CPL_DIR "/calls-list.on"
+/* The wheel shows the songs as a list (else BMW's three rows); read at each Connect. */
+#define CPL_SONG_LIST_ON CPL_DIR "/song-list.on"
+/* Volume boost of CarPlay's music: 3, 6 or 9 (dB); missing or anything else = off. Read every 2 s in a session. */
+#define CPL_MEDIA_GAIN_TXT CPL_DIR "/media_gain_db.txt"
+/* EXPERIMENTAL: hand the CarPlay destination to BMW's navigation. For now only logs what the phone sends of the route. */
+#define CPL_BMW_NAV_ON CPL_DIR "/bmw-nav.on"
+/* The recent calls' missed mark: 0 "Missed: ", 1 "M: ", 2 none; read at each Connect. */
+#define CPL_CALLS_MARK_TXT CPL_DIR "/calls-mark.txt"
+
+/* Test switch: with cluster.on (and logs.on) the plugin logs whether the instrument cluster's display is reachable
+ * (plugin/cluster_watch.h). It only reads and logs: nothing is drawn or sent. */
+#define CPL_CLUSTER_ON CPL_DIR "/cluster.on"
+
+/* Test switch: with clusterdraw.on (and cluster.on, logs.on) one arrow is drawn in the instrument cluster for 20 s, once
+ * (the plugin deletes the file then), with the car standing (plugin/cluster_draw.h). This one SENDS to the cluster. Never in a normal stick. */
+#define CPL_CLUSTER_DRAW CPL_DIR "/clusterdraw.on"
+
+/* Test switch: with clusterrec.on (and cluster.on, logs.on) the plugin writes to its log what HmiMain sends to the instrument
+ * cluster and the head-up display (ring addresses 0x0102, 0x0103) and gets from them, and how much goes where else, while
+ * BMW's navigation guides. It only listens: nothing is sent or changed (plugin/cpl_hmi.cpp, "cluster recorder"). */
+#define CPL_CLUSTER_REC CPL_DIR "/clusterrec.on"
+#define CPL_LIVE_DATA CPL_DIR "/livedata.on" /* exists = the live car data recorder (live_data.h): asks for values, logs a summary */
+
+/* Switch: with directions.on CarPlay's next turn is shown as a line of text in BMW's track-list window in the cluster
+ * (plugin/cluster_dirs.h); units.txt holds "km" or "mi" (no file: mi). arrowtest.on shows three rows of arrow characters
+ * there, to learn which ones the cluster's font has. Nothing is sent on the ring. */
+#define CPL_DIRECTIONS_ON CPL_DIR "/directions.on"
+#define CPL_ARROWTEST_ON CPL_DIR "/arrowtest.on"
+#define CPL_UNITS_TXT CPL_DIR "/units.txt"
+
 /* Native 1280x480 route, the only CarPlay video route: the phone is offered
  * 1280x480 (one 1280x480 view area, CPL_WIDE_MM_W x CPL_WIDE_MM_H or
  * physmm.txt), and the DSP writes YCbCr 4:2:2 into surfaces of our own on
@@ -337,6 +378,7 @@
 #define CICPLAY_IN_BYEBYE 7 /* Disconnect button: end the CarPlay session */
 #define CICPLAY_IN_LOCATION                                                    \
   9 /* a = latitude, b = longitude, CIC units (2^32 = 360 deg) */
+#define CICPLAY_IN_QUEUE 11 /* a = the index in the phone's playback queue to play (cicplay_queue), b = 0 */
 #define CICPLAY_IN_REQUEST_UI 10 /* a = CPL_UI_* target, b = 0 */
 
 #define CPL_UI_MAPS 0 /* requestUI url="maps:" (CarPlay Maps / navigation) */
@@ -382,4 +424,31 @@ struct cpl_location {
   unsigned char minute;
   unsigned char second;
 };
+/* The phone's playback queue, cicplay_queue(): the track that plays is entry index of 0..count - 1. */
+struct cpl_queue {
+    int index, count;
+};
+
+#define CPL_ARROWS_ON CPL_DIR "/arrows.on" /* exists = the phone's turn arrows in the instrument cluster */
+/* exists = the owner switched the cluster arrows off (CarPlay page button or a long push of the steering-wheel scroll wheel);
+ * kept across sessions. */
+#define CPL_ARROWS_HIDDEN CPL_DIR "/arrows.hidden"
+/* When the arrow comes up: "<city miles> <highway miles> <mph>", default "0.5 2 45": above that speed the highway distance. */
+#define CPL_ARROWS_NEAR_TXT CPL_DIR "/arrows-near.txt"
+#define CPL_ARROWS_STREET_ON CPL_DIR "/arrows-street.on" /* the street to turn into, under the cluster arrow (frame 1, BMW's ComingStreet) */
+#define CPL_LANES_TEST_ON CPL_DIR "/lanes-test.on"   /* a parked test: 4 made-up arrows with lanes, 10 s each, after each Connect */
+#define CPL_ARROWS_TEST_ON CPL_DIR "/arrows-test.on" /* for a test: two arrows of PR 36 without a route after each Connect (arrowtest.on is our older test) */
+
+/* The phone's route guidance (iAP2 0x5201 / 0x5202), cicplay_guidance(). type: the maneuver's kind as the phone numbers
+ * it; angle: the way out, clockwise from straight on; unit: 0 km, 1 mi, 2 m, 3 yd, 4 ft. */
+/* One lane of the road at the next maneuver (iAP2 0x5204), left to right, cicplay_lanes(). angle: the lane's way, degrees
+ * clockwise from straight on; highlight: the way to take in it, if has_highlight. */
+struct cpl_lane { int recommended, angle, has_highlight, highlight; };
+enum { CPL_LANES_MAX = 8 };
+
+struct cpl_guidance {
+    int active, type, has_angle, angle, left_hand, unit;
+    char distance[12];
+};
+
 #endif

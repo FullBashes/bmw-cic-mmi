@@ -1,6 +1,6 @@
 # CPPlugin (CarPlay) installer, sourced by the stick's copie_scr.sh. It shares that script's shell: $USB, $PLUG,
 # $V (dspload, for byte compares and the DSP image), inst (copy if different, verify, atomic rename), flush and
-# CHANGED (1 when anything was installed; copie_scr.sh then reboots once). An error stops the rest of this part
+# CHANGED (1 when anything was installed; copie_scr.sh then reboots once), prog (a line for the progress screen). An error stops the rest of this part
 # (CPL_INSTALL_STOPPED).
 #
 #   HDD   /mnt/hbdebug/cpl         : auxsrc, libcicplay.so, mfi/certificate.p7b + identity.pk8 (from the stick's MFI/)
@@ -12,7 +12,7 @@
 #         copy of /mnt/hbdebug/core (cpl_logs below)
 #   HDD   /mnt/hbdebug/cpl/<switch> : the files of $USB/CPLSET/ named in CPL_SWITCHES (below), as the stick says:
 #         one that is not on the stick is removed. Files not in the list (logs.on, vlead_ms.txt, ...) are never touched.
-#         One-shot ones (CPL_ONCE: aecrec.on) are renamed <name>.used on the stick once installed.
+#         One-shot ones (CPL_ONCE: aecrec.on, clusterdraw.on) are renamed <name>.used on the stick once installed.
 # The AirPlay/lockdown state in /mnt/hbdebug/cpl/state is never touched.
 
 # Switch files the stick sets. logs.on, name.txt, drive.txt and buttons.txt are only ever set from the stick, never
@@ -23,8 +23,8 @@ CPL_SWITCHES="dra300.push dra300_ms.txt dra300_packs.txt dbglvl.txt delack.on ac
 [ -f "$USB/CPLSET/switches.list" ] && CPL_SWITCHES="$CPL_SWITCHES $(cat "$USB/CPLSET/switches.list")"
 # One-shot switches: installed from the stick, then renamed <name>.used on it so re-inserting the stick to collect
 # logs neither re-arms it nor removes an unused switch; a stick with neither removes the CIC's copy. aecrec.on records
-# the next call (both voices).
-CPL_ONCE="aecrec.on"
+# the next call (both voices). clusterdraw.on draws one test arrow in the instrument cluster (CLUSTER_NOTES.md).
+CPL_ONCE="aecrec.on clusterdraw.on"
 
 cpl_switches() {
     for N in $CPL_SET_ONLY; do
@@ -146,6 +146,7 @@ cpl_install() {
         return 0
     }
 
+    prog "5 SAVING LOGS"
     cpl_logs
 
     # One level at a time: the CIC's mkdir -p walks up to /mnt, which fails there.
@@ -155,7 +156,9 @@ cpl_install() {
             return 1
         }
     done
+    prog "25 PREPARING THE VIDEO DECODER"
     cpl_dsp || return 1
+    prog "55 INSTALLING CARPLAY"
     inst "$CPAY/libcicplay.so" "$CDIR/libcicplay.so" 644 || return 1
     inst "$CPAY/auxsrc" "$CDIR/auxsrc" 755 || return 1
     # The MFi identity, from the stick's MFI/: certificate.p7b and identity.pk8 (the key, PKCS#8 DER).
@@ -173,8 +176,10 @@ cpl_install() {
             inst "$F" "$CDIR/fw/${F##*/}" 644 || return 1
         done
     fi
+    prog "70 ICONS AND SETTINGS"
     cpl_icons
     cpl_switches
+    prog "80 INSTALLING THE MENU PLUGIN"
     CCHG=0
     for S in so xml manifest; do "$V" verify "$CTARGET/CPPlugin.$S" "$CPAY/CPPlugin.$S" || CCHG=1; done
     if [ "$CCHG" = 1 ]; then
@@ -302,6 +307,10 @@ cpl_info() {
     echo "CICINFO_WRITTEN"
 }
 
-cpl_install || echo "CPL_INSTALL_STOPPED (what was installed before the error stays; CarPlay may not work)"
+cpl_install || {
+    echo "CPL_INSTALL_STOPPED (what was installed before the error stays; CarPlay may not work)"
+    CPL_FAILED=1
+}
+prog "92 WRITING THE REPORT"
 cpl_info
 flush

@@ -58,10 +58,18 @@ const char *cp_wireless_bt_mac(const struct cp_wireless *w);
 const char *cp_wireless_ipv4(const struct cp_wireless *w);
 const char *cp_wireless_ipv6(const struct cp_wireless *w);
 int cp_wireless_channel(const struct cp_wireless *w);
+/* 1: every send to the dongle has failed for 3 s: unplugged or dead (the session ends at once). */
+int cp_wireless_dongle_gone(struct cp_wireless *w);
 
 int cp_wireless_page_phone(struct cp_wireless *w, int force);
 void cp_wireless_drop_bt(struct cp_wireless *w);
 void cp_wireless_mark_manual_disconnect(struct cp_wireless *w, const char *peer_mac);
 void cp_wireless_clear_manual_disconnect(struct cp_wireless *w);
+/* Several phones (bt_stack.h). Called often, always from one thread: who CarPlay runs with (NULL: nobody), and so who may
+ * join. */
+void cp_wireless_phones(struct cp_wireless *w, const char *session_peer);
+/* CarPlay came up with this phone; sta: its Wi-Fi address if that is certain, else NULL. */
+void cp_wireless_phone_used(struct cp_wireless *w, const char *peer_mac, const uint8_t *sta);
+int cp_wireless_phone_by_wifi(struct cp_wireless *w, const uint8_t sta[6], char out[18]);
 
 #endif

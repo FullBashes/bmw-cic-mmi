@@ -3,6 +3,7 @@
  * connection 0x58 and the CIC mixes them (voice_qnx.c). Only dra300_pcm talks to the DSP; this file never
  * builds a command. */
 #include <errno.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,8 +29,14 @@
 #define STAT_US 5000000u
 #define QUERY_MS 40                   /* 0xA7 time info: reply wait (the writer must not stop long) */
 #define QUERY_MISSES 3                /* unanswered in a row: not asked again this session */
-#define BAND_MS 15                    /* no drift correction within +-15 ms of the target */
+#define BAND_MS 15                    /* a start or a settled burst this close above the target is not cut */
 #define EMA_SHIFT 7                   /* level smoothing: 1/128 per pack, ~1.3 s */
+#define RS_TAPS 32                    /* resampler: windowed sinc, this many frames around each output frame */
+#define RS_PHASES 128                 /* steps between two frames in its table; linear in between */
+#define RS_SPARE 20                   /* frames it needs behind a pack: RS_TAPS / 2 + the pack's own drift, spare */
+#define RS_ERR_MS 60                  /* further from the target counts as this far: at most 2000 ppm */
+#define RS_SHIFT 8                    /* the error is smoothed again, 1/256 per pack (~2.7 s): the rate moves slowly */
+#define RS_BACK_S 30                  /* an error is taken back over this long */
 #define OPEN_FAILS 3                  /* failed opens in a row: state FAILED (CPPlugin shows it; there is no other path) */
 #define RETRY_MIN_MS 2000
 #define RETRY_MAX_MS 30000
@@ -39,6 +46,13 @@
 #define QUIET_PEAK 64                 /* media peaking under this (of 32767, about -54 dBFS) counts as silent */
 #define QUIET_LOG_MS 400              /* quiet media this long is logged, and its end: tells a silence in the
                                        * phone's music apart from one the car makes (prompts, connections) */
+
+#define MG_BLOCK 84                   /* volume boost: the limiter's look-ahead (1.75 ms), a whole part of a pack */
+#define MG_CEIL 32000.0f              /* boosted peaks end here (-0.2 dBFS); louder music than that is left as it is */
+#define MG_HOLD 9                     /* blocks (16 ms) the gain stays down after a peak: longer than between two peaks of
+                                       * a bass note, so the gain does not move with the wave (distortion) */
+#define MG_REL 0.0116f                /* then back up, per block: 150 ms time constant */
+#define MG_SLEW 0.02f                 /* another setting: at most this much gain per block (off to +6 dB in 90 ms) */
 
 /* ---------------- time, backend ---------------- */
 
@@ -73,6 +87,12 @@ static const struct dra_backend *g_dra_be = &k_dra300_be;   /* the host test may
 static pthread_mutex_t g_dra_glock = PTHREAD_MUTEX_INITIALIZER;
 static int g_dra_state = CPL_AUDIO_OFF;
 static int g_dra_handles;
+
+static volatile int g_boost_db;        /* dra_out_boost: 0, 3, 6, 9 */
+static volatile int g_boost_prompt;    /* dra_out_prompt */
+
+void dra_out_boost(int db) { g_boost_db = db == 3 || db == 6 || db == 9 ? db : 0; }
+void dra_out_prompt(int on) { g_boost_prompt = on != 0; }
 
 int dra_out_state(void)
 {
@@ -115,8 +135,15 @@ struct dra_out {
     int reprime_from_underrun;       /* 1: next re-prime arms the post-burst settle check */
     uint64_t trim_settle_at;         /* 0: disarmed; else deadline for one clean post-burst settle cut */
     int32_t ema;                     /* smoothed FIFO level, frames << 8 */
-    int adj_n;
+    float *rs;                       /* resampler table: RS_PHASES + 1 rows of RS_TAPS */
+    uint32_t rs_phase;               /* position between two FIFO frames, 0.32 */
+    int32_t rs_err;                  /* smoothed distance from the target, frames << 8 */
     uint32_t target, over, band;     /* frames */
+    /* volume boost (media_gain) */
+    int16_t mg_held[2 * MG_BLOCK];   /* the block that goes out next */
+    float mg_max;                    /* the most gain it can take */
+    float mg_cur, mg_set;            /* gain at its start; the setting's, on its way to it */
+    int mg_hold;
     int64_t ceil_burst;              /* frames x 1e6: CEIL_BURST (push) or 4 bursts + 1 pack (pull) */
     uint32_t burst;                  /* frames the writer hands over at once when a buffer comes back: one pack
                                       * (push), pull_packs packs (pull); the FIFO level swings by that much */
@@ -136,9 +163,11 @@ struct dra_out {
     uint32_t lvl_min_p, lvl_max_p;
     uint64_t lvl_sum_p, lvl_n_p;
     uint64_t blocked_max_p;          /* longest write, us */
+    int peak_p;                      /* the media's, before the boost */
+    float mg_min_p;                  /* least gain (the limiter), 0: none yet */
     uint64_t stat_at;
     /* clock comparison from the session's first STAT on (the start's priming and buffer fill left out): the
-     * phone's frames between two packet arrivals, the DSP's between two buffer returns, the drift steps */
+     * phone's frames between two packet arrivals, the DSP's between two buffer returns, the drift taken out */
     int base_set;
     uint64_t base_t, base_push_t, base_pushed, base_written, base_ret_t, base_ret_written;
     uint64_t ret_t, ret_written;     /* the last write that waited for a buffer: when it got one, frames before it */
@@ -256,6 +285,21 @@ void dra_out_push_lr(struct dra_out *d, const int16_t *l, const int16_t *r, size
     pthread_mutex_unlock(&d->lock);
 }
 
+/* The gain the boost asks for. */
+static float boost_gain(void)
+{
+    static const float gains[] = {1.0f, 1.4125375f, 1.9952623f, 2.8183829f};   /* 0, 3, 6, 9 dB */
+    return g_boost_prompt ? 1.0f : gains[g_boost_db / 3];
+}
+
+/* d->lock held (or no thread yet): nothing held back, the setting's gain from the first frame. */
+static void media_gain_reset(struct dra_out *d)
+{
+    memset(d->mg_held, 0, sizeof(d->mg_held));
+    d->mg_max = d->mg_cur = d->mg_set = boost_gain();
+    d->mg_hold = 0;
+}
+
 void dra_out_restart(struct dra_out *d, const char *why)
 {
     uint32_t level;
@@ -267,7 +311,8 @@ void dra_out_restart(struct dra_out *d, const char *why)
     d->primed = 0;
     d->reprime_from_underrun = 0;
     d->trim_settle_at = 0;
-    d->adj_n = 0;
+    d->rs_phase = 0;
+    media_gain_reset(d);
     d->restarts++;
     d->flush_req = 1;
     pthread_cond_signal(&d->cond);
@@ -278,12 +323,91 @@ void dra_out_restart(struct dra_out *d, const char *why)
 
 /* ---------------- one pack (d->lock held) ---------------- */
 
-/* Media frames for one pack: from the FIFO (with the drift step adj: +1 drop, -1 insert) or
+/* The phone's clock and the DSP's are a few hundred ppm apart. Dropping or repeating single frames to make up for it
+ * is audible: at 250 ppm 12 times a second, with an error 27 dB under a 1 kHz tone and as loud as one of 18 kHz.
+ * So the music is resampled to the DSP's clock: RS_TAPS taps of a Blackman windowed sinc, at a rate that follows the
+ * FIFO level. Rows: the position between two frames, 0 to 1. NULL without memory (then the frames go out as they are). */
+static float *rs_table(void)
+{
+    const double pi = 3.14159265358979324;
+    float *t = malloc((RS_PHASES + 1) * RS_TAPS * sizeof(float)), *c = t;
+    int p, k;
+    for (p = 0; t && p <= RS_PHASES; p++, c += RS_TAPS) {
+        double f = (double)p / RS_PHASES, sum = 0, v[RS_TAPS];
+        for (k = 0; k < RS_TAPS; k++) {
+            double x = k - (RS_TAPS / 2 - 1) - f, a = 2 * pi * (x + RS_TAPS / 2) / RS_TAPS;
+            v[k] = (fabs(x) < 1e-9 ? 1.0 : sin(pi * x) / (pi * x)) * (0.42 - 0.5 * cos(a) + 0.08 * cos(2 * a));
+            sum += v[k];
+        }
+        for (k = 0; k < RS_TAPS; k++)
+            c[k] = (float)(v[k] / sum);
+    }
+    return t;
+}
+
+static int16_t s16_sat(float v)
+{
+    int32_t i = (int32_t)(v >= 0 ? v + 0.5f : v - 0.5f);
+    return (int16_t)(i > 32767 ? 32767 : i < -32768 ? -32768 : i);
+}
+
+/* d->lock held, the FIFO holds DRA_PACK_FRAMES + RS_SPARE: one pack at 1 + r FIFO frames per output frame. */
+static void media_resample(struct dra_out *d, int16_t *out)
+{
+    float x[2 * (DRA_PACK_FRAMES + RS_TAPS + 4)];
+    int32_t max = (int32_t)ms_frames(RS_ERR_MS), err = (d->ema >> 8) - (int32_t)d->target, r, moved;
+    int64_t pos = d->rs_phase;
+    uint32_t i, n;
+    if (err > max)
+        err = max;
+    if (err < -max)
+        err = -max;
+    d->rs_err += (err * 256 - d->rs_err) >> RS_SHIFT;
+    r = (int32_t)((int64_t)d->rs_err * (int64_t)((1ull << 32) / (DRA_RATE * RS_BACK_S)) / 256);   /* 0.32 */
+    for (i = 0; i < DRA_PACK_FRAMES + RS_TAPS + 4; i++) {   /* the frames before f_r are the ones played last */
+        const int16_t *s = d->fifo + 2 * ((d->f_r + i - RS_TAPS / 2) & (FIFO_FRAMES - 1));
+        x[2 * i] = s[0];
+        x[2 * i + 1] = s[1];
+    }
+    for (n = 0; n < DRA_PACK_FRAMES; n++, pos += r) {
+        uint32_t f = (uint32_t)pos;
+        const float *in = x + 2 * ((int32_t)n + (int32_t)(pos >> 32) + 1), *a, *b;
+        float g = (float)(int32_t)(f % (0xffffffffu / RS_PHASES + 1)) * (RS_PHASES / 4294967296.0f);
+        float l0 = 0, l1 = 0, r0 = 0, r1 = 0;
+        if (!d->rs) {
+            out[2 * n] = (int16_t)in[RS_TAPS - 2];
+            out[2 * n + 1] = (int16_t)in[RS_TAPS - 1];
+            continue;
+        }
+        a = d->rs + f / (0xffffffffu / RS_PHASES + 1) * RS_TAPS;
+        b = a + RS_TAPS;
+        for (i = RS_TAPS; i; i--) {
+            float lv = *in++, rv = *in++, ca = *a++, cb = *b++;
+            l0 += lv * ca;
+            r0 += rv * ca;
+            l1 += lv * cb;
+            r1 += rv * cb;
+        }
+        out[2 * n] = s16_sat(l0 + g * (l1 - l0));
+        out[2 * n + 1] = s16_sat(r0 + g * (r1 - r0));
+    }
+    moved = (int32_t)(pos >> 32);
+    d->rs_phase = (uint32_t)pos;
+    fifo_drop(d, (uint32_t)((int32_t)DRA_PACK_FRAMES + moved));
+    if (moved > 0) {
+        d->drops += (unsigned long)moved;
+        d->drops_p += (unsigned long)moved;
+    } else if (moved < 0) {
+        d->inserts += (unsigned long)-moved;
+        d->inserts_p += (unsigned long)-moved;
+    }
+}
+
+/* Media frames for one pack: from the FIFO (resampled to the DSP's clock) or
  * silence. Returns the frames of media in out (the rest is zero). */
 static uint32_t media_take(struct dra_out *d, int16_t *out, uint64_t now)
 {
-    uint32_t level = d->f_w - d->f_r, need, i, k, n;
-    int adj = 0;
+    uint32_t level = d->f_w - d->f_r, i;
     memset(out, 0, sizeof(int16_t) * 2 * DRA_PACK_FRAMES);
     if (!d->primed) {
         /* the writer looks once per burst, so the level is between the target and a burst more when it starts;
@@ -309,7 +433,7 @@ static uint32_t media_take(struct dra_out *d, int16_t *out, uint64_t now)
         }
         d->primed = 1;
         d->ema = (int32_t)(d->target << 8);
-        d->adj_n = 0;
+        d->rs_phase = 0;
         if (trimmed || d->reprime_from_underrun)
             d->trim_settle_at = now + TRIM_SETTLE_US;
         d->reprime_from_underrun = 0;
@@ -324,7 +448,7 @@ static uint32_t media_take(struct dra_out *d, int16_t *out, uint64_t now)
             d->trims_p++;
             d->trim_frames += cut;
             d->ema = (int32_t)(d->target << 8);
-            d->adj_n = 0;
+            d->rs_phase = 0;
             if (d->trims <= 5 || d->trims % 50 == 0)
                 LOGW(TAG, "[audio-dra300.late_burst] %lu ms queued after burst settled: the oldest %lu ms dropped "
                           "(trim %lu)",
@@ -332,21 +456,10 @@ static uint32_t media_take(struct dra_out *d, int16_t *out, uint64_t now)
             level = keep;
         }
     }
-    {
-        int32_t err = (d->ema >> 8) - (int32_t)d->target, mag = err < 0 ? -err : err, every;
-        if (mag > (int32_t)d->band) {
-            every = mag > 4 * (int32_t)d->band ? 1 : mag > 2 * (int32_t)d->band ? 4 : 16;
-            if (++d->adj_n >= every) {
-                d->adj_n = 0;
-                adj = err > 0 ? 1 : -1;
-            }
-        } else {
-            d->adj_n = 0;
-        }
-    }
-    need = (uint32_t)((int)DRA_PACK_FRAMES + adj);
-    if (level < need) {
+    if (level < DRA_PACK_FRAMES + RS_SPARE) {
         /* underrun: what is there, then silence; primes again */
+        if (level > DRA_PACK_FRAMES)
+            level = DRA_PACK_FRAMES;
         for (i = 0; i < level; i++) {
             const int16_t *s = d->fifo + 2 * ((d->f_r + i) & (FIFO_FRAMES - 1));
             out[2 * i] = s[0];
@@ -364,39 +477,12 @@ static uint32_t media_take(struct dra_out *d, int16_t *out, uint64_t now)
                  (unsigned)level, (unsigned)DRA_PACK_FRAMES, frames_ms(d->target), d->underruns);
         return level;
     }
-    /* k: where the dropped / inserted frame goes (the middle of the pack) */
-    k = DRA_PACK_FRAMES / 2;
-    for (i = 0, n = 0; n < DRA_PACK_FRAMES; i++, n++) {
-        const int16_t *s = d->fifo + 2 * ((d->f_r + i) & (FIFO_FRAMES - 1));
-        if (adj > 0 && i == k) {
-            const int16_t *t = d->fifo + 2 * ((d->f_r + i + 1) & (FIFO_FRAMES - 1));
-            out[2 * n] = (int16_t)(((int32_t)s[0] + t[0]) >> 1);
-            out[2 * n + 1] = (int16_t)(((int32_t)s[1] + t[1]) >> 1);
-            i++;
-            continue;
-        }
-        out[2 * n] = s[0];
-        out[2 * n + 1] = s[1];
-        if (adj < 0 && i == k && n + 1 < DRA_PACK_FRAMES) {
-            const int16_t *t = d->fifo + 2 * ((d->f_r + i + 1) & (FIFO_FRAMES - 1));
-            n++;
-            out[2 * n] = (int16_t)(((int32_t)s[0] + t[0]) >> 1);
-            out[2 * n + 1] = (int16_t)(((int32_t)s[1] + t[1]) >> 1);
-        }
-    }
-    fifo_drop(d, i);
-    if (adj > 0) {
-        d->drops++;
-        d->drops_p++;
-    } else if (adj < 0) {
-        d->inserts++;
-        d->inserts_p++;
-    }
+    media_resample(d, out);
     return DRA_PACK_FRAMES;
 }
 
 /* d->lock held: a whole pack of media. A run of it under QUIET_PEAK is logged once it reaches QUIET_LOG_MS, and
- * again when sound comes back, at the time the pack goes to decoder 3 (heard after the DSP's queue). */
+ * again when sound comes back, at the time the pack goes to decoder 3 (heard after the DSP's queue). Before the boost. */
 static void quiet_track(struct dra_out *d, const int16_t *out)
 {
     int peak = 0;
@@ -406,6 +492,8 @@ static void quiet_track(struct dra_out *d, const int16_t *out)
         if (v > peak)
             peak = v;
     }
+    if (peak > d->peak_p)
+        d->peak_p = peak;
     if (peak < QUIET_PEAK) {
         d->quiet_frames += DRA_PACK_FRAMES;
         if (!d->quiet_logged && d->quiet_frames >= ms_frames(QUIET_LOG_MS)) {
@@ -419,6 +507,61 @@ static void quiet_track(struct dra_out *d, const int16_t *out)
         LOGI(TAG, "media sound again after %lu ms quiet (peak %d)", frames_ms(d->quiet_frames), peak);
     d->quiet_frames = 0;
     d->quiet_logged = 0;
+}
+
+/* d->lock held: the volume boost, in place on a whole pack that comes out MG_BLOCK frames later. Each block's peak says
+ * how much gain it can take; the gain moves in a straight line across the block before it and never above what either
+ * of the two can take, so nothing is clipped. Both channels get the same gain. It never goes under 1: with the boost
+ * off the samples are not touched. */
+static void media_gain(struct dra_out *d, int16_t *pcm)
+{
+    const float want = boost_gain();
+    int b, i;
+    for (b = 0; b < DRA_PACK_FRAMES / MG_BLOCK; b++, pcm += 2 * MG_BLOCK) {
+        int16_t in[2 * MG_BLOCK];
+        float g = d->mg_cur, max, to, step;
+        memcpy(in, pcm, sizeof(in));
+        if (d->mg_set < want)
+            d->mg_set = want - d->mg_set > MG_SLEW ? d->mg_set + MG_SLEW : want;
+        else if (d->mg_set > want)
+            d->mg_set = d->mg_set - want > MG_SLEW ? d->mg_set - MG_SLEW : want;
+        max = d->mg_set;
+        if (max > 1.0f) {
+            int peak = 0;
+            for (i = 0; i < 2 * MG_BLOCK; i++) {
+                int v = in[i] < 0 ? -(int)in[i] : in[i];
+                if (v > peak)
+                    peak = v;
+            }
+            if ((float)peak * max > MG_CEIL)
+                max = (float)peak >= MG_CEIL ? 1.0f : MG_CEIL / (float)peak;
+        }
+        to = max < d->mg_max ? max : d->mg_max;
+        if (to <= g * 1.01f && to < d->mg_set)
+            d->mg_hold = MG_HOLD;            /* a peak at (or under) the gain of now */
+        if (to > g) {
+            if (d->mg_hold > 0) {
+                d->mg_hold--;
+                to = g;
+            } else if (to - g > 0.0005f) {
+                to = g + (to - g) * MG_REL;
+            }
+        }
+        step = (to - g) * (1.0f / MG_BLOCK);
+        if (g == 1.0f && to == 1.0f) {
+            memcpy(pcm, d->mg_held, sizeof(in));
+        } else {
+            for (i = 0; i < MG_BLOCK; i++, g += step) {
+                pcm[2 * i] = s16_sat((float)d->mg_held[2 * i] * g);
+                pcm[2 * i + 1] = s16_sat((float)d->mg_held[2 * i + 1] * g);
+            }
+        }
+        memcpy(d->mg_held, in, sizeof(in));
+        d->mg_max = max;
+        d->mg_cur = to;
+        if (d->mg_min_p == 0 || to < d->mg_min_p)
+            d->mg_min_p = to;
+    }
 }
 
 /* One pack of output: media (or silence). */
@@ -438,6 +581,7 @@ static void dra_fill(struct dra_out *d, int16_t *out, uint64_t now)
     } else {
         quiet_track(d, out);
     }
+    media_gain(d, out);
 }
 
 /* ---------------- writer thread ---------------- */
@@ -535,7 +679,7 @@ static void stat_line(struct dra_out *d, uint64_t now, const struct dra300_pcm_s
     LOGI(TAG, "STAT %lu ms: queue avg %lu ms (min %lu, max %lu, target %lu, smoothed %ld); phone %lu frames, DSP took "
               "%lu, longest write %lu ms, ceiling waits %lu; underruns %lu, silence %lu ms; drift -%lu/+%lu frames; "
               "trims %lu; clocks over %lu s: phone %+ld ppm, DSP %+ld ppm, corrected %+ld ppm; DSP %s "
-              "level %u consumed %u, audio out %d, %lu buffers with it",
+              "level %u consumed %u, audio out %d, %lu buffers with it; music peak %d, boost +%d dB, gain %d..%d %%",
          (unsigned long)(span / 1000u), d->lvl_n_p ? frames_ms(d->lvl_sum_p / d->lvl_n_p) : 0ul,
          d->lvl_n_p ? frames_ms(d->lvl_min_p) : 0ul, frames_ms(d->lvl_max_p), frames_ms(d->target),
          (long)frames_ms((uint64_t)(d->ema > 0 ? d->ema >> 8 : 0)), (unsigned long)d->pushed_p,
@@ -549,7 +693,8 @@ static void stat_line(struct dra_out *d, uint64_t now, const struct dra300_pcm_s
              ? (long)((adj - d->base_adj) * 1000000ll / (long long)(d->written - d->base_written))
              : 0,
          q == DRA300_OK ? "time info" : q == 1 ? "not asked" : dra300_pcm_strerror(q),
-         (unsigned)st->dsp_level, (unsigned)st->dsp_consumed, st->audio_out, (unsigned long)st->buffers_with_dsp);
+         (unsigned)st->dsp_level, (unsigned)st->dsp_consumed, st->audio_out, (unsigned long)st->buffers_with_dsp,
+         d->peak_p, g_boost_db, (int)(d->mg_min_p * 100.0f + 0.5f), (int)(d->mg_set * 100.0f + 0.5f));
     d->stat_at = now;
     d->under_p = d->drops_p = d->inserts_p = d->trims_p = d->ceil_waits_p = 0;
     d->pushed_p = d->written_p = d->silence_p = 0;
@@ -557,6 +702,8 @@ static void stat_line(struct dra_out *d, uint64_t now, const struct dra300_pcm_s
     d->lvl_max_p = 0;
     d->lvl_sum_p = d->lvl_n_p = 0;
     d->blocked_max_p = 0;
+    d->peak_p = 0;
+    d->mg_min_p = 0;
 }
 
 static void open_failed(struct dra_out *d, uint64_t now, uint64_t *retry_at, const char *code, const char *what)
@@ -628,6 +775,7 @@ static void *writer_main(void *arg)
             d->primed = 0;
             d->reprime_from_underrun = 0;
             d->trim_settle_at = 0;
+            media_gain_reset(d);
             d->query_misses = 0;
             d->tok = d->ceil_burst;
             d->tok_at = now;
@@ -747,7 +895,7 @@ static void *writer_main(void *arg)
         }
     }
     /* stop: the rest of the pending pack and at most STOP_PLAY_MS more of the FIFO (as it is: no
-     * priming or drift step), then mmipc_writer's end of stream */
+     * priming or drift), then mmipc_writer's end of stream */
     if (d->h) {
         uint32_t left = d->f_w - d->f_r;
         void *h = d->h;
@@ -763,6 +911,7 @@ static void *writer_main(void *arg)
                     buf[2 * i] = f[0];
                     buf[2 * i + 1] = f[1];
                 }
+                media_gain(d, buf);    /* (the last MG_BLOCK frames stay in it) */
                 fifo_drop(d, n);
                 left -= n;
                 pend = n;
@@ -817,6 +966,8 @@ struct dra_out *dra_out_start(const struct dra_out_cfg *cfg)
         set_state(CPL_AUDIO_DRA300_FAILED);
         return NULL;
     }
+    d->rs = rs_table();
+    media_gain_reset(d);
     d->cfg = *cfg;
     d->be = g_dra_be;
     d->target = ms_frames(cfg->target_ms);
@@ -844,6 +995,7 @@ struct dra_out *dra_out_start(const struct dra_out_cfg *cfg)
         LOGE(TAG, "[audio-dra300.no_thread] writer thread not created: no DRA300 audio");
         pthread_cond_destroy(&d->cond);
         pthread_mutex_destroy(&d->lock);
+        free(d->rs);
         free(d->fifo);
         free(d);
         set_state(CPL_AUDIO_DRA300_FAILED);
@@ -851,10 +1003,11 @@ struct dra_out *dra_out_start(const struct dra_out_cfg *cfg)
     }
     LOGI(TAG, "DRA300 path: decoder 3, WAVE 48000 Hz 2 ch 16 bit, %s mode (%lu ms to the DSP at once, up to twice that "
               "with it); FIFO target "
-              "%d ms (cut above +%lu ms), drift by single frames outside +-%d ms, ceiling %d frames/s + %lu ms, idle "
+              "%d ms (cut above +%lu ms), resampled to the DSP's clock%s, ceiling %d frames/s + %lu ms, idle "
               "stop %d ms",
-         cfg->push ? "push" : "pull", frames_ms(d->burst), cfg->target_ms, frames_ms(d->burst + d->over), BAND_MS,
-         CEIL_RATE, frames_ms((uint64_t)(d->ceil_burst / 1000000)), cfg->idle_stop_ms);
+         cfg->push ? "push" : "pull", frames_ms(d->burst), cfg->target_ms, frames_ms(d->burst + d->over),
+         d->rs ? "" : " (NOT: no memory for the table)", CEIL_RATE,
+         frames_ms((uint64_t)(d->ceil_burst / 1000000)), cfg->idle_stop_ms);
     return d;
 }
 
@@ -875,6 +1028,7 @@ void dra_out_stop(struct dra_out *d)
          d->drops, d->inserts, d->trims, (unsigned long long)frames_ms(d->trim_frames), d->overflows, d->restarts);
     pthread_cond_destroy(&d->cond);
     pthread_mutex_destroy(&d->lock);
+    free(d->rs);
     free(d->fifo);
     free(d);
 }

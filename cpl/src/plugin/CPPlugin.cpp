@@ -50,6 +50,7 @@ private:
 #include "cpl_messages.h"
 #include "cpl_paths.h"
 #include "cpl_hmi_api.h"
+#include "dark_mode.h"
 
 /* QNX 6.3 libc (no C++ runtime headers available for this target). */
 extern "C" {
@@ -59,6 +60,7 @@ int close(int);
 int read(int, void*, unsigned int);
 int fsync(int);
 int unlink(const char*);
+int rename(const char*, const char*);
 int mkdir(const char*, int);
 int access(const char*, int);
 struct timespec { long tv_sec; long tv_nsec; };
@@ -104,6 +106,24 @@ enum {
     ACTION_BACK_MAIN = 303,
     ACTION_CONNECT = 381, ACTION_DISCONNECT = 387, ACTION_LOGS = 304,
     ACTION_AUTO = 389,
+    ACTION_DARK_PAGE = 390, ACTION_DARK_FIRST = 391,   /* 391..394: the modes of dark_mode.h in order */
+    MODEL_DARK_FIRST = 395, MODEL_DARK_LINE = 399, MODEL_DARK_BUTTON = 400,     /* 395..398: those buttons' texts */
+    ACTION_ARROWS = 464, MODEL_ARROWS_BUTTON = 401,     /* the cluster arrows on / off (arrows.hidden) */
+    PAGE_DARK = 30, PAGE_DARK_FIRST = 31, EVENT_DARK = 407,
+    ACTION_PHONES = 440, ACTION_PHONE_ROW = 441, /* 441..446 */
+    ACTION_PHONE_ADD = 447, ACTION_PHONE_CONNECT = 448, ACTION_PHONE_MAIN = 449, ACTION_PHONE_REMOVE = 450,
+    PAGE_PHONES = 40, PAGE_PHONES_FIRST = 41, PAGE_PHONE = 50, PAGE_PHONE_FIRST = 51,
+    /* Settings (60) and Cluster (70) pages: each button shows its value and changes it when pressed */
+    ACTION_CLUSTER_PAGE = 470, ACTION_SET_FPS = 471, ACTION_SET_AUDIO = 472, ACTION_SET_MIRROR = 473, ACTION_SET_DRIVE = 474,
+    ACTION_SET_STREET = 475, ACTION_SET_LANES = 476, ACTION_SET_CALLS = 477, ACTION_SETTINGS_PAGE = 478,
+    MODEL_S_AUTO = 490, MODEL_S_FPS = 491, MODEL_S_AUDIO = 492, MODEL_S_MIRROR = 493, MODEL_S_DRIVE = 494,
+    MODEL_S_LOGS = 495, MODEL_S_NOTE = 496, MODEL_S_STREET = 497, MODEL_S_LANES = 498, MODEL_S_CALLS = 499,
+    /* choice pages (a list, the current one marked, as BMW's): 80 Max FPS, 90 audio buffer, 100 missed calls, 110 volume
+     * boost; choices 541..560 (models 511..530) in that order, the boost's row 505 (model 531), events 414..417 */
+    ACTION_CHOICE_FIRST = 541,   /* not 481: 494..500 are model ids too, and one id cannot be both (car test 21) */ MODEL_CHOICE_FIRST = 511, ACTION_BOOST_PAGE = 505, MODEL_S_BOOST = 531, EVENT_CHOICE_FIRST = 414,
+    PAGE_CHOICE_FIRST = 80, ACTION_SET_BMWNAV = 510, MODEL_S_BMWNAV = 532,
+    MODEL_C_NOTE = 500, ACTION_SET_SONGS = 479, ACTION_SET_MARK = 480, MODEL_S_SONGS = 501, MODEL_S_MARK = 502,
+    PAGE_SET = 60, PAGE_SET_FIRST = 61, PAGE_CLU = 70, PAGE_CLU_FIRST = 71, EVENT_SET = 412, EVENT_CLU = 413,
     MODEL_STATUS = 382,
     MODEL_SCREEN = 386,
     PAGE_MAIN = 20, PAGE_MAIN_FIRST = 21,
@@ -429,11 +449,231 @@ static bool onTuiVideoParcel(void*, const bmw::Parcel& p) {
     return false;
 }
 
+/* ---------------- "Dark mode" page ---------------- */
+static int sh_dark_mode() {
+    char t[16]; int f = open(CPL_DARK_TXT, 0 /* O_RDONLY */), n = f < 0 ? 0 : read(f, t, sizeof t);
+    if (f >= 0) close(f);
+    return dark_mode_of(t, n);
+}
+/* Written beside the old one first: a power cut leaves one or the other. */
+static int sh_dark_save(int mode) {
+    const char* w = dark_word(mode); int n = 0, ok;
+    while (w[n]) ++n;
+    int f = open(CPL_DARK_TXT ".new", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (f < 0) return 0;
+    ok = write(f, w, n) == n; fsync(f); close(f);
+    return ok && rename(CPL_DARK_TXT ".new", CPL_DARK_TXT) == 0;
+}
+/* The button on the CarPlay page says what is chosen. */
+static void sh_dark_button(void* app, int mode) {
+    char b[64]; unsigned n = sh_put_str(b, 0, CPL_MSG_DARK_BUTTON);
+    n = sh_put_str(b, n, mode == DARK_NEVER ? CPL_MSG_DARK_SHORT_NEVER : mode == DARK_ALWAYS ? CPL_MSG_DARK_SHORT_ALWAYS : CPL_MSG_DARK_SHORT_AUTO);
+    b[n] = 0; sh_ui(app, MODEL_DARK_BUTTON, b);
+}
+static void sh_dark_show(void* app, int mode) {
+    sh_dark_button(app, mode);
+    static const char* const kText[DARK_MODES] = {CPL_MSG_DARK_NEVER, CPL_MSG_DARK_LIGHTS, CPL_MSG_DARK_NIGHT, CPL_MSG_DARK_ALWAYS};
+    for (int m = 0; m < DARK_MODES; ++m) {
+        char b[64]; unsigned n = sh_put_str(b, 0, kText[m]);
+        if (m == mode) n = sh_put_str(b, n, CPL_MSG_DARK_CHOSEN);
+        b[n] = 0; sh_ui(app, MODEL_DARK_FIRST + m, b);
+    }
+    if (sh_hmi) sh_hmi->on_dark(app, mode);
+}
+static bool onDarkFocus(void* obj, const KeyMap&) { sh_dark_show(obj, sh_dark_mode()); return false; }
+static bool onDarkParcel(void* obj, const bmw::Parcel&) { sh_dark_show(obj, sh_dark_mode()); return false; }
+static bool onDarkPage(void* obj, const bmw::Parcel&) {
+    sh_dark_show(obj, sh_dark_mode());
+    sh_trigger_event(obj, EVENT_DARK);
+    return true;
+}
+static bool dark_choose(void* obj, int mode) {
+    int ok = sh_dark_save(mode);
+    sh_clog_val("dark mode chosen (0 never, 1 with the lights, 2 at night, 3 always)", mode);
+    if (!ok) sh_clog("dark mode: could not be saved");
+    sh_dark_show(obj, ok ? mode : sh_dark_mode());
+    return true;
+}
+static bool onDarkNever(void* obj, const bmw::Parcel&) { return dark_choose(obj, DARK_NEVER); }
+static bool onDarkLights(void* obj, const bmw::Parcel&) { return dark_choose(obj, DARK_WITH_LIGHTS); }
+static bool onDarkNight(void* obj, const bmw::Parcel&) { return dark_choose(obj, DARK_AT_NIGHT); }
+static bool onDarkAlways(void* obj, const bmw::Parcel&) { return dark_choose(obj, DARK_ALWAYS); }
+
+/* ---------------- "Phones" pages: all in libcicplay (cpl_hmi.cpp) ---------------- */
+static bool phones(void* obj, int what) {
+    if (load_hmi(obj)) sh_hmi->on_phones(obj, what);
+    return true;
+}
+template <int What> static bool onPhones(void* obj, const bmw::Parcel&) { return phones(obj, What); }
+template <int What> static bool onPhonesFocus(void* obj, const KeyMap&) { if (sh_hmi) sh_hmi->on_phones(obj, What); return false; }
+template <int What> static bool onPhonesParcel(void* obj, const bmw::Parcel&) { if (sh_hmi) sh_hmi->on_phones(obj, What); return false; }
+
+/* The cluster arrows' button says whether they are on; pressed, it turns them off or on (the arrows read the file every
+ * second, as after a long push of the wheel). */
+static void sh_arrows_button(void* app) {
+    sh_ui(app, MODEL_ARROWS_BUTTON, sh_file_exists(CPL_ARROWS_HIDDEN) ? CPL_MSG_ARROWS_OFF : CPL_MSG_ARROWS_ON);
+}
+static bool onArrows(void* obj, const bmw::Parcel&) {
+    if (sh_file_exists(CPL_ARROWS_HIDDEN)) { unlink(CPL_ARROWS_HIDDEN); sh_clog("cluster arrows: switched on (CarPlay page)"); }
+    else { sh_touch(CPL_ARROWS_HIDDEN, 1); sh_clog("cluster arrows: switched off (CarPlay page)"); }
+    sh_arrows_button(obj);
+    sh_ui(obj, MODEL_C_NOTE, CPL_MSG_C_NOTE);
+    return true;
+}
+/* ---------------- Settings and Cluster pages ---------------- */
+static int sh_read_int(const char* path, int def) {
+    char b[16]; int f = open(path, 0 /* O_RDONLY */), n = f < 0 ? 0 : read(f, b, sizeof b - 1);
+    if (f >= 0) close(f);
+    int v = 0, k = 0;
+    while (k < n && (b[k] == ' ' || b[k] == '\t')) ++k;
+    int start = k;
+    for (; k < n && b[k] >= '0' && b[k] <= '9' && v < 100000; ++k) v = v * 10 + (b[k] - '0');
+    return k > start ? v : def;
+}
+/* Beside the old one first, then renamed: a power cut leaves one or the other. 1 ok. */
+static int sh_write_int(const char* path, int v) {
+    char tmp[160]; unsigned n = sh_put_str(tmp, 0, path); n = sh_put_str(tmp, n, ".new"); tmp[n] = 0;
+    char t[16]; unsigned k = sh_put_int(t, 0, v); t[k++] = '\n';
+    int f = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (f < 0) return 0;
+    int ok = write(f, t, k) == (int)k; fsync(f); close(f);
+    return ok && rename(tmp, path) == 0;
+}
+static int sh_flag_set(const char* path, int on) {
+    if (on) return sh_touch(path, 1) != 0;
+    return unlink(path) == 0 || !sh_file_exists(path);
+}
+static const int kSetFps[] = {10, 15, 20, 25, 30, 45, 60};
+static const int kSetAudio[] = {200, 300, 400, 500, 700, 1000};
+static void sh_line(void* app, unsigned model, const char* name, const char* word, int num, const char* unit) {
+    char b[96]; unsigned n = sh_put_str(b, 0, name);
+    if (word) n = sh_put_str(b, n, word); else { n = sh_put_int(b, n, num); if (unit) n = sh_put_str(b, n, unit); }
+    b[n] = 0; sh_ui(app, model, b);
+}
+static int sh_set_failed = 0;   /* the last change could not be written */
+static void sh_settings_show(void* app) {
+    sh_dark_button(app, sh_dark_mode());
+    int ao_off = sh_file_exists(CPL_AUTO_OFF);
+    sh_line(app, MODEL_S_AUTO, CPL_MSG_S_AUTO, ao_off ? CPL_MSG_S_OFF : CPL_MSG_S_ON, 0, 0);
+    sh_line(app, MODEL_S_FPS, CPL_MSG_S_FPS, 0, sh_read_int(CPL_FPS_TXT, CPL_FPS), 0);
+    sh_line(app, MODEL_S_AUDIO, CPL_MSG_S_AUDIO, 0, sh_read_int(CPL_DRA300_MS_TXT, CPL_DRA300_MS), " ms");
+    sh_line(app, MODEL_S_MIRROR, CPL_MSG_S_MIRROR, sh_file_exists(CPL_MIRROR_ON) ? CPL_MSG_S_ON : CPL_MSG_S_OFF, 0, 0);
+    sh_line(app, MODEL_S_DRIVE, CPL_MSG_S_DRIVE, sh_read_int(CPL_DRIVE_TXT, 0) == 1 ? CPL_MSG_S_RIGHT : CPL_MSG_S_LEFT, 0, 0);
+    sh_line(app, MODEL_S_LOGS, CPL_MSG_S_LOGS, sh_logs ? CPL_MSG_S_ON : CPL_MSG_S_OFF, 0, 0);
+    int boost = sh_read_int(CPL_MEDIA_GAIN_TXT, 0);
+    if (boost == 3 || boost == 6 || boost == 9) sh_line(app, MODEL_S_BOOST, CPL_MSG_S_BOOST "+", 0, boost, " dB");
+    else sh_line(app, MODEL_S_BOOST, CPL_MSG_S_BOOST, CPL_MSG_S_BOOST_OFF, 0, 0);
+    sh_ui(app, MODEL_S_NOTE, sh_set_failed ? CPL_MSG_S_NOT_SAVED : CPL_MSG_S_NOTE);
+}
+static void sh_cluster_show(void* app) {
+    sh_arrows_button(app);
+    sh_line(app, MODEL_S_STREET, CPL_MSG_S_STREET, sh_file_exists(CPL_ARROWS_STREET_ON) ? CPL_MSG_S_ON : CPL_MSG_S_OFF, 0, 0);
+    sh_line(app, MODEL_S_LANES, CPL_MSG_S_LANES, sh_file_exists(CPL_LANES_ON) ? CPL_MSG_S_ON : CPL_MSG_S_OFF, 0, 0);
+    sh_line(app, MODEL_S_CALLS, CPL_MSG_S_CALLS, sh_file_exists(CPL_CALLS_LIST_ON) ? CPL_MSG_S_ON : CPL_MSG_S_OFF, 0, 0);
+    int mark = sh_read_int(CPL_CALLS_MARK_TXT, 0);
+    sh_line(app, MODEL_S_MARK, CPL_MSG_S_MARK, mark == 1 ? CPL_MSG_S_MARK_SHORT : mark == 2 ? CPL_MSG_S_MARK_NONE : CPL_MSG_S_MARK_LONG, 0, 0);
+    sh_line(app, MODEL_S_BMWNAV, CPL_MSG_S_BMWNAV, sh_file_exists(CPL_BMW_NAV_ON) ? CPL_MSG_S_ON : CPL_MSG_S_OFF, 0, 0);
+    sh_line(app, MODEL_S_SONGS, CPL_MSG_S_SONGS, sh_file_exists(CPL_SONG_LIST_ON) ? CPL_MSG_S_SONGS_LIST : CPL_MSG_S_SONGS_BMW, 0, 0);
+    sh_ui(app, MODEL_C_NOTE, sh_set_failed ? CPL_MSG_S_NOT_SAVED : CPL_MSG_C_NOTE);
+}
+static void sh_set_log(const char* what, int v, int ok) {
+    char b[96]; unsigned n = sh_put_str(b, 0, ok ? "settings: " : "settings: NOT saved: ");
+    n = sh_put_str(b, n, what); b[n] = 0; sh_clog_val(b, v);
+    sh_set_failed = !ok;
+}
+static bool onSettingsPage(void* obj, const bmw::Parcel&) {
+    sh_set_failed = 0; sh_settings_show(obj); sh_trigger_event(obj, EVENT_SET); return true;
+}
+static bool onClusterPage(void* obj, const bmw::Parcel&) {
+    sh_set_failed = 0; sh_cluster_show(obj); sh_trigger_event(obj, EVENT_CLU); return true;
+}
+/* ---- choice pages ---- */
+enum { CH_FPS, CH_AUDIO, CH_MARK, CH_BOOST, CH_PAGES };
+static const int kChBoost[] = {0, 3, 6, 9};
+static const int kChMark[] = {0, 1, 2};
+static const unsigned char kChFirst[CH_PAGES] = {0, 7, 13, 16}, kChCount[CH_PAGES] = {7, 6, 3, 4};
+static int ch_value(int page, int i) {
+    return page == CH_FPS ? kSetFps[i] : page == CH_AUDIO ? kSetAudio[i] : page == CH_MARK ? kChMark[i] : kChBoost[i];
+}
+static int ch_now(int page) {
+    if (page == CH_FPS) return sh_read_int(CPL_FPS_TXT, CPL_FPS);
+    if (page == CH_AUDIO) return sh_read_int(CPL_DRA300_MS_TXT, CPL_DRA300_MS);
+    if (page == CH_MARK) return sh_read_int(CPL_CALLS_MARK_TXT, 0);
+    int b = sh_read_int(CPL_MEDIA_GAIN_TXT, 0); return b == 3 || b == 6 || b == 9 ? b : 0;
+}
+static void ch_text(char* b, int page, int v) {
+    unsigned n = 0;
+    if (page == CH_FPS) n = sh_put_int(b, 0, v);
+    else if (page == CH_AUDIO) { n = sh_put_int(b, 0, v); n = sh_put_str(b, n, " ms"); }
+    else if (page == CH_MARK) n = sh_put_str(b, 0, v == 1 ? CPL_MSG_S_MARK_SHORT : v == 2 ? CPL_MSG_S_MARK_NONE : CPL_MSG_S_MARK_LONG);
+    else if (v) { n = sh_put_str(b, 0, "+"); n = sh_put_int(b, n, v); n = sh_put_str(b, n, " dB"); }
+    else n = sh_put_str(b, 0, CPL_MSG_S_BOOST_OFF);
+    b[n] = 0;
+}
+static void ch_show(void* app, int page) {
+    int now = ch_now(page);
+    for (int i = 0; i < kChCount[page]; ++i) {
+        int v = ch_value(page, i);
+        char t[64], b[72]; ch_text(t, page, v);
+        unsigned n = sh_put_str(b, 0, v == now ? "\xb7 " : "   ");   /* Latin-1 middle dot, as BMW marks the choice */
+        n = sh_put_str(b, n, t); b[n] = 0;
+        sh_ui(app, MODEL_CHOICE_FIRST + kChFirst[page] + i, b);
+    }
+}
+static bool ch_open(void* obj, int page) {
+    ch_show(obj, page); sh_trigger_event(obj, EVENT_CHOICE_FIRST + page); return true;
+}
+static bool ch_pick(void* obj, int k) {
+    int page = 0;
+    while (page + 1 < CH_PAGES && k >= kChFirst[page + 1]) ++page;
+    int v = ch_value(page, k - kChFirst[page]), ok;
+    if (page == CH_FPS) { ok = sh_write_int(CPL_FPS_TXT, v); sh_set_log("max fps", v, ok); }
+    else if (page == CH_AUDIO) { ok = sh_write_int(CPL_DRA300_MS_TXT, v); sh_set_log("audio buffer ms", v, ok); }
+    else if (page == CH_MARK) { ok = sh_write_int(CPL_CALLS_MARK_TXT, v); sh_set_log("missed calls mark (0 Missed:, 1 M:, 2 none)", v, ok); }
+    else { ok = v ? sh_write_int(CPL_MEDIA_GAIN_TXT, v) : sh_flag_set(CPL_MEDIA_GAIN_TXT, 0); sh_set_log("volume boost dB", v, ok); }
+    ch_show(obj, page);
+    if (page == CH_MARK) { sh_cluster_show(obj); sh_trigger_event(obj, EVENT_CLU); }   /* back to the page it came from */
+    else { sh_settings_show(obj); sh_trigger_event(obj, EVENT_SET); }
+    return true;
+}
+template <int K> static bool onChoice(void* obj, const bmw::Parcel&) { return ch_pick(obj, K); }
+template <int P> static bool onChoiceFocus(void* obj, const KeyMap&) { ch_show(obj, P); return false; }
+template <int P> static bool onChoiceParcel(void* obj, const bmw::Parcel&) { ch_show(obj, P); return false; }
+static bool onSetFps(void* obj, const bmw::Parcel&) { return ch_open(obj, CH_FPS); }
+static bool onSetAudio(void* obj, const bmw::Parcel&) { return ch_open(obj, CH_AUDIO); }
+static bool onBoostPage(void* obj, const bmw::Parcel&) { return ch_open(obj, CH_BOOST); }
+static bool onSetMirror(void* obj, const bmw::Parcel&) {
+    int v = !sh_file_exists(CPL_MIRROR_ON);
+    sh_set_log("mirroring", v, sh_flag_set(CPL_MIRROR_ON, v)); sh_settings_show(obj); return true;
+}
+static bool onSetDrive(void* obj, const bmw::Parcel&) {
+    int v = sh_read_int(CPL_DRIVE_TXT, 0) == 1 ? 0 : 1;
+    sh_set_log("right-hand drive", v, sh_write_int(CPL_DRIVE_TXT, v)); sh_settings_show(obj); return true;
+}
+static bool sh_cluster_flag(void* obj, const char* path, const char* what) {
+    int v = !sh_file_exists(path);
+    sh_set_log(what, v, sh_flag_set(path, v)); sh_cluster_show(obj); return true;
+}
+static bool onSetStreet(void* obj, const bmw::Parcel&) { return sh_cluster_flag(obj, CPL_ARROWS_STREET_ON, "street name"); }
+static bool onSetLanes(void* obj, const bmw::Parcel&) { return sh_cluster_flag(obj, CPL_LANES_ON, "lanes"); }
+static bool onSetCalls(void* obj, const bmw::Parcel&) { return sh_cluster_flag(obj, CPL_CALLS_LIST_ON, "recent calls"); }
+static bool onSetBmwNav(void* obj, const bmw::Parcel&) { return sh_cluster_flag(obj, CPL_BMW_NAV_ON, "bmw navigation (EXPERIMENTAL)"); }
+static bool onSetSongs(void* obj, const bmw::Parcel&) { return sh_cluster_flag(obj, CPL_SONG_LIST_ON, "song list"); }
+static bool onSetMark(void* obj, const bmw::Parcel&) { return ch_open(obj, CH_MARK); }
+static bool onSetFocus(void* obj, const KeyMap&) { sh_settings_show(obj); return false; }
+static bool onSetParcel(void* obj, const bmw::Parcel&) { sh_settings_show(obj); return false; }
+static bool onCluFocus(void* obj, const KeyMap&) { sh_cluster_show(obj); return false; }
+static bool onCluParcel(void* obj, const bmw::Parcel&) { sh_cluster_show(obj); return false; }
+
 static bool onPageFocus(void* obj, const KeyMap&) {
+    sh_arrows_button(obj);
+    sh_dark_button(obj, sh_dark_mode());
     if (sh_hmi) sh_hmi->on_page_open(obj); else sh_status_line_pre(obj);
     return false;
 }
 static bool onPageParcel(void* obj, const bmw::Parcel&) {
+    sh_arrows_button(obj);
+    sh_dark_button(obj, sh_dark_mode());
     if (sh_hmi) sh_hmi->on_page_open(obj); else sh_status_line_pre(obj);
     return false;
 }
@@ -448,8 +688,9 @@ static bool onDisconnect(void* obj, const bmw::Parcel&) {
     if (sh_hmi) sh_hmi->on_disconnect(obj);
     return true;
 }
+static void sh_settings_show(void* app);
 static bool onAuto(void* obj, const bmw::Parcel&) {
-    if (sh_hmi) { sh_hmi->on_auto(obj); return true; }
+    if (sh_hmi) { sh_hmi->on_auto(obj); sh_settings_show(obj); return true; }
     int is_off = sh_file_exists(CPL_AUTO_OFF) || sh_file_exists(CPL_AUTO_MARK);
     if (is_off) {
         unlink(CPL_AUTO_MARK); unlink(CPL_AUTO_OFF);
@@ -461,6 +702,7 @@ static bool onAuto(void* obj, const bmw::Parcel&) {
         sh_clog("Auto-open off");
     }
     sh_status_line_pre(obj);
+    sh_settings_show(obj);
     return true;
 }
 static bool onLogs(void* obj, const bmw::Parcel&) {
@@ -477,6 +719,7 @@ static bool onLogs(void* obj, const bmw::Parcel&) {
     }
     if (sh_hmi) sh_hmi->on_logs(obj, sh_logs);
     else sh_status_line_pre(obj);
+    sh_settings_show(obj);
     return true;
 }
 static bool onLocation(void*, const bmw::Parcel& parcel) {
@@ -504,12 +747,26 @@ static void key_handlers(bmw::PluginApp* app) {
     AddMap add_map = self ? (AddMap)dlsym(self, "_ZN3bmw9PluginApp17addHandlerWithMapEjRKNS_8DelegateIbRKNS_3MapIjNS_7VariantEEEvvvEE") : 0;
     AddMapSub add_map_sub = self ? (AddMapSub)dlsym(self, "_ZN3bmw9PluginApp17addHandlerWithMapEjjRKNS_8DelegateIbRKNS_3MapIjNS_7VariantEEEvvvEE") : 0;
     if (add_map && add_map_sub) {
-        KeyHandler keys = {app, &onKeys}, focus = {app, &onFocus}, vis = {app, &onVisible}, page = {app, &onPageFocus};
+        KeyHandler keys = {app, &onKeys}, focus = {app, &onFocus}, vis = {app, &onVisible}, page = {app, &onPageFocus}, dark = {app, &onDarkFocus};
+        KeyHandler list = {app, &onPhonesFocus<CPL_PHONES_SHOW>}, one = {app, &onPhonesFocus<CPL_PHONE_SHOW>};
         add_map(app, CP_KEYS, keys);
         add_map_sub(app, CP_SCREEN, 1, focus);
         add_map_sub(app, CP_SCREEN, CP_EVENT_VISIBLE, vis);
         add_map_sub(app, PAGE_MAIN, 1, page);
         add_map_sub(app, PAGE_MAIN_FIRST, 1, page);
+        add_map_sub(app, PAGE_DARK, 1, dark);
+        add_map_sub(app, PAGE_DARK_FIRST, 1, dark);
+        add_map_sub(app, PAGE_PHONES, 1, list);
+        add_map_sub(app, PAGE_PHONES_FIRST, 1, list);
+        add_map_sub(app, PAGE_PHONE, 1, one);
+        add_map_sub(app, PAGE_PHONE_FIRST, 1, one);
+        KeyHandler set = {app, &onSetFocus}, clu = {app, &onCluFocus};
+        add_map_sub(app, PAGE_SET, 1, set);
+        add_map_sub(app, PAGE_SET_FIRST, 1, set);
+        add_map_sub(app, PAGE_CLU, 1, clu);
+        add_map_sub(app, PAGE_CLU_FIRST, 1, clu);
+        KeyHandler chf[CH_PAGES] = {{app, &onChoiceFocus<0>}, {app, &onChoiceFocus<1>}, {app, &onChoiceFocus<2>}, {app, &onChoiceFocus<3>}};
+        for (int p = 0; p < CH_PAGES; ++p) { add_map_sub(app, PAGE_CHOICE_FIRST + 10 * p, 1, chf[p]); add_map_sub(app, PAGE_CHOICE_FIRST + 10 * p + 1, 1, chf[p]); }
         sh_clog("key handlers: addHandlerWithMap");
         return;
     }
@@ -518,6 +775,14 @@ static void key_handlers(bmw::PluginApp* app) {
     h.stub = &onFocusParcel; app->addHandler(CP_SCREEN, 1, h);
     h.stub = &onVisibleParcel; app->addHandler(CP_SCREEN, CP_EVENT_VISIBLE, h);
     h.stub = &onPageParcel; app->addHandler(PAGE_MAIN, 1, h); app->addHandler(PAGE_MAIN_FIRST, 1, h);
+    h.stub = &onDarkParcel; app->addHandler(PAGE_DARK, 1, h); app->addHandler(PAGE_DARK_FIRST, 1, h);
+    h.stub = &onPhonesParcel<CPL_PHONES_SHOW>; app->addHandler(PAGE_PHONES, 1, h); app->addHandler(PAGE_PHONES_FIRST, 1, h);
+    h.stub = &onPhonesParcel<CPL_PHONE_SHOW>; app->addHandler(PAGE_PHONE, 1, h); app->addHandler(PAGE_PHONE_FIRST, 1, h);
+    h.stub = &onSetParcel; app->addHandler(PAGE_SET, 1, h); app->addHandler(PAGE_SET_FIRST, 1, h);
+    h.stub = &onCluParcel; app->addHandler(PAGE_CLU, 1, h); app->addHandler(PAGE_CLU_FIRST, 1, h);
+    { typedef bool (*Stub)(void*, const bmw::Parcel&);
+      static const Stub kCh[CH_PAGES] = {&onChoiceParcel<0>, &onChoiceParcel<1>, &onChoiceParcel<2>, &onChoiceParcel<3>};
+      for (int p = 0; p < CH_PAGES; ++p) { h.stub = kCh[p]; app->addHandler(PAGE_CHOICE_FIRST + 10 * p, 1, h); app->addHandler(PAGE_CHOICE_FIRST + 10 * p + 1, 1, h); } }
     sh_clog_val("key handlers: Parcel (no addHandlerWithMap), readers found", g_parcel_u8 && g_parcel_avail);
 }
 
@@ -607,6 +872,46 @@ extern "C" void* cpl_create(bmw::IDispatcher& dispatcher, const char* name,
     sh_add(app, ACTION_DISCONNECT, &onDisconnect);
     sh_add(app, ACTION_AUTO, &onAuto);
     sh_add(app, ACTION_LOGS, &onLogs);
+    sh_add(app, ACTION_DARK_PAGE, &onDarkPage);
+    sh_add(app, ACTION_ARROWS, &onArrows);
+    sh_add(app, ACTION_SETTINGS_PAGE, &onSettingsPage);
+    sh_add(app, ACTION_CLUSTER_PAGE, &onClusterPage);
+    sh_add(app, ACTION_SET_FPS, &onSetFps);
+    sh_add(app, ACTION_SET_AUDIO, &onSetAudio);
+    sh_add(app, ACTION_SET_MIRROR, &onSetMirror);
+    sh_add(app, ACTION_SET_DRIVE, &onSetDrive);
+    sh_add(app, ACTION_SET_STREET, &onSetStreet);
+    sh_add(app, ACTION_SET_LANES, &onSetLanes);
+    sh_add(app, ACTION_SET_CALLS, &onSetCalls);
+    sh_add(app, ACTION_SET_SONGS, &onSetSongs);
+    sh_add(app, ACTION_SET_MARK, &onSetMark);
+    sh_add(app, ACTION_BOOST_PAGE, &onBoostPage);
+    sh_add(app, ACTION_SET_BMWNAV, &onSetBmwNav);
+    sh_add(app, ACTION_CHOICE_FIRST + 0, &onChoice<0>);   sh_add(app, ACTION_CHOICE_FIRST + 1, &onChoice<1>);
+    sh_add(app, ACTION_CHOICE_FIRST + 2, &onChoice<2>);   sh_add(app, ACTION_CHOICE_FIRST + 3, &onChoice<3>);
+    sh_add(app, ACTION_CHOICE_FIRST + 4, &onChoice<4>);   sh_add(app, ACTION_CHOICE_FIRST + 5, &onChoice<5>);
+    sh_add(app, ACTION_CHOICE_FIRST + 6, &onChoice<6>);   sh_add(app, ACTION_CHOICE_FIRST + 7, &onChoice<7>);
+    sh_add(app, ACTION_CHOICE_FIRST + 8, &onChoice<8>);   sh_add(app, ACTION_CHOICE_FIRST + 9, &onChoice<9>);
+    sh_add(app, ACTION_CHOICE_FIRST + 10, &onChoice<10>); sh_add(app, ACTION_CHOICE_FIRST + 11, &onChoice<11>);
+    sh_add(app, ACTION_CHOICE_FIRST + 12, &onChoice<12>); sh_add(app, ACTION_CHOICE_FIRST + 13, &onChoice<13>);
+    sh_add(app, ACTION_CHOICE_FIRST + 14, &onChoice<14>); sh_add(app, ACTION_CHOICE_FIRST + 15, &onChoice<15>);
+    sh_add(app, ACTION_CHOICE_FIRST + 16, &onChoice<16>); sh_add(app, ACTION_CHOICE_FIRST + 17, &onChoice<17>);
+    sh_add(app, ACTION_CHOICE_FIRST + 18, &onChoice<18>); sh_add(app, ACTION_CHOICE_FIRST + 19, &onChoice<19>);
+    sh_add(app, ACTION_DARK_FIRST + DARK_NEVER, &onDarkNever);
+    sh_add(app, ACTION_DARK_FIRST + DARK_WITH_LIGHTS, &onDarkLights);
+    sh_add(app, ACTION_DARK_FIRST + DARK_AT_NIGHT, &onDarkNight);
+    sh_add(app, ACTION_DARK_FIRST + DARK_ALWAYS, &onDarkAlways);
+    sh_add(app, ACTION_PHONES, &onPhones<CPL_PHONES_OPEN>);
+    sh_add(app, ACTION_PHONE_ROW + 0, &onPhones<CPL_PHONE_ROW + 0>);
+    sh_add(app, ACTION_PHONE_ROW + 1, &onPhones<CPL_PHONE_ROW + 1>);
+    sh_add(app, ACTION_PHONE_ROW + 2, &onPhones<CPL_PHONE_ROW + 2>);
+    sh_add(app, ACTION_PHONE_ROW + 3, &onPhones<CPL_PHONE_ROW + 3>);
+    sh_add(app, ACTION_PHONE_ROW + 4, &onPhones<CPL_PHONE_ROW + 4>);
+    sh_add(app, ACTION_PHONE_ROW + 5, &onPhones<CPL_PHONE_ROW + 5>);
+    sh_add(app, ACTION_PHONE_ADD, &onPhones<CPL_PHONES_ADD>);
+    sh_add(app, ACTION_PHONE_CONNECT, &onPhones<CPL_PHONE_CONNECT>);
+    sh_add(app, ACTION_PHONE_MAIN, &onPhones<CPL_PHONE_MAIN>);
+    sh_add(app, ACTION_PHONE_REMOVE, &onPhones<CPL_PHONE_REMOVE>);
     key_handlers(app);
     location_init(app);
     sh_hmi_tid = pthread_self();
