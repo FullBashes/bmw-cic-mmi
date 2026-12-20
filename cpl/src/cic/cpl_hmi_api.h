@@ -51,6 +51,7 @@ typedef struct cpl_hmi_ops {
     void (*on_logs)(void *app, int on);
     void (*on_page_open)(void *app);
     void (*on_phones)(void *app, int what); /* CPL_PHONE*_* */
+    void (*on_dark)(void *app, int mode); /* "Dark mode" page opened or a choice made (dark_mode.h) */
     void (*on_keys)(const unsigned *values, unsigned valid);
     void (*on_focus)(int gained, int has_val);
     void (*on_visible)(int vis);

@@ -60,12 +60,14 @@
 #include "cp_mfi.h"
 #include "cpl_messages.h"
 #include "cpl_paths.h"
+#include "../plugin/dark_mode.h"
 #include "dsp_hooks.h"
 #include "file_writer.h"
 #include "input_latency.h"
 #include "cpl_name.h"
 #include "cpl_oem_icon.h"
 #include "iap2/iap2.h"
+#include "cpl_meta_iap2.h"
 #include "net/cp_net.h"
 #include "audio.h"
 #include "audio_dra300.h"
@@ -104,6 +106,9 @@ static volatile long long g_start_sent_ms;
  * back to LISTENING (e.g. an aborted pair-setup), the AIRPLAY_CONNECT_MS
  * timeout restarts so the page does not hang on "Waiting for the iPhone". */
 static volatile int g_phone_came;
+
+/* The priority of the worker and, by inheritance, of libcicplay's receive threads: the HMI thread's, round robin. */
+#define CPL_SESSION_PRIO 11
 
 static long long mono_ms(void)
 {
@@ -148,7 +153,7 @@ struct session {
     struct audio_slot slots[AUDIO_SLOTS];
     uint8_t video_cfg[1024];       /* last avcC of the main screen */
     size_t video_cfg_len;
-    uint8_t mirror_cfg[1024];      /* last avcC of the screen mirroring stream (mirror.on) */
+    uint8_t mirror_cfg[1024];      /* last avcC of the screen mirroring stream */
     size_t mirror_cfg_len;
     /* The screen mirroring sound (AAC-ELD): open while the phone has it set up; its output only while the route is
      * ours, as the CarPlay media slots (under g_audio_lock). */
@@ -156,7 +161,7 @@ struct session {
     struct audio_stream *mirror_audio;
 };
 
-/* Screen mirroring (mirror.on, wireless only): the receiver, and whether a mirroring stream is up (it then owns the
+/* Screen mirroring (every wireless session, beside CarPlay): the receiver, and whether a mirroring stream is up (it then owns the
  * picture: CarPlay's frames are dropped) and has given its avcC. */
 static struct ap_mirror *g_mirror = NULL;
 static volatile int g_mirror_live = 0;
@@ -276,43 +281,14 @@ static void status(const char *s)
     LOGI(TAG, "STATUS %s", s);
 }
 
-/* Decoder 3's settings: dra300.push (push mode instead of pull), dra300_ms.txt (jitter buffer target), dra300_packs.txt
- * (packs per pull buffer). Read at each probe and route. */
-static void dra_cfg(struct dra_out_cfg *c)
-{
-    FILE *f;
-    dra_out_cfg_default(c);
-    c->push = access(CPL_DRA300_PUSH, F_OK) == 0;
-    f = fopen(CPL_DRA300_MS_TXT, "r");
-    if (f) {
-        int v = 0;
-        if (fscanf(f, "%d", &v) == 1 && v >= 40 && v <= 1000)
-            c->target_ms = v;
-        else
-            LOGW(TAG, CPL_DRA300_MS_TXT " refused (want 40..1000 ms): %d ms", c->target_ms);
-        fclose(f);
-    }
-    f = fopen(CPL_DRA300_PACKS_TXT, "r");
-    if (f) {
-        int v = 0;
-        if (fscanf(f, "%d", &v) == 1 && v >= 7 && v <= DRA_PULL_PACKS_MAX)
-            c->pull_packs = v;
-        else
-            LOGW(TAG, CPL_DRA300_PACKS_TXT " refused (want 7..%d): %d packs", DRA_PULL_PACKS_MAX, c->pull_packs);
-        fclose(f);
-    }
-}
-
 /* Which codecs /info offers besides LPCM. Over USB none, so wired audio stays uncompressed LPCM and avoids
  * software decoding on the SH4 (offering buffered stream 103 causes iOS apps such as Safari to select AAC).
  * Over Wi-Fi the phone sends no LPCM (with only LPCM offered it sets up no audio at all), so media is offered
- * as AAC-LC on stream 102, decoded on the SH4 (audio_dsp.c). Buffered stream 103 is left disabled (untested
- * on hardware; stream 102 is sufficient). Siri, calls, prompts and the microphone are offered as Opus over
- * Wi-Fi (voice_qnx.c). */
+ * as AAC-LC on stream 102, decoded by the DRA300 (audio_dsp.c). Buffered
+ * stream 103 is left disabled (untested on hardware; stream 102 is sufficient). Siri, calls, prompts and the
+ * microphone are offered as Opus over Wi-Fi (voice_qnx.c). */
 static void offer_codecs(struct airplay_config *ac, int wireless)
 {
-    struct dra_out_cfg c;
-    dra_cfg(&c);
     ac->main_high_aac = wireless != 0;
     ac->voice_opus = wireless != 0;
     ac->main_buffered = false;
@@ -388,9 +364,9 @@ static void media_apply(struct session *s)
         pthread_mutex_lock(&g_audio_lock);
         {
             struct dra_out_cfg c;
-            dra_cfg(&c);
-            LOGI(TAG, "audio: DRA300 decoder 3 (%s mode, %d packs a buffer, target %d ms; prompts on FABNavi under 0x58)",
-                 c.push ? "push" : "pull", c.pull_packs, c.target_ms);
+            dra_out_cfg_default(&c);
+            LOGI(TAG, "audio: DRA300 decoder 3 (pull mode, %d packs a buffer, target %d ms; prompts on FABNavi under 0x58)",
+                 c.pull_packs, c.target_ms);
             s->audio = audio_start(&c);
         }
         if (!s->audio)
@@ -568,7 +544,7 @@ static void on_video_frame(void *user, int stream_type, const uint8_t *data, siz
     pthread_mutex_unlock(&g_video_lock);
 }
 
-/* ---------------- screen mirroring callbacks (ap_mirror.h; mirror.on) ---------------- */
+/* ---------------- screen mirroring callbacks (ap_mirror.h) ---------------- */
 
 static void gop_clear(void)
 {
@@ -866,7 +842,7 @@ static int mirror_start(struct session *s, const struct airplay_config *ac, stru
     g_mirror_ready = 0;
     g_mirror = ap_mirror_start(&mc, &mcb, s);
     if (!g_mirror) {
-        LOGE(TAG, "[cicplay.mirror.start] " CPL_MIRROR_ON ": the screen mirroring receiver did not start");
+        LOGE(TAG, "[cicplay.mirror.start] the screen mirroring receiver did not start");
         return 0;
     }
     memset(extra, 0, 2 * sizeof(extra[0]));
@@ -878,7 +854,7 @@ static int mirror_start(struct session *s, const struct airplay_config *ac, stru
     snprintf(extra[1].instance, sizeof(extra[1].instance), "%s", ap_mirror_raop_name(g_mirror));
     extra[1].port = extra[0].port;
     extra[1].txt_len = (uint16_t)ap_mirror_txt_raop(g_mirror, extra[1].txt, sizeof(extra[1].txt));
-    LOGI(TAG, CPL_MIRROR_ON ": screen mirroring receiver \"%s\" beside CarPlay (port %d)", name,
+    LOGI(TAG, "screen mirroring receiver \"%s\" beside CarPlay (port %d)", name,
          ap_mirror_port(g_mirror));
     return 2;
 }
@@ -1171,6 +1147,7 @@ static void on_iap2_closed(void *user, enum iap2_link link, enum iap2_close_reas
 {
     (void)user;
     LOGI(TAG, "iap2[%d] closed: %s (%s)", (int)link, iap2_close_reason_name(reason), detail);
+    cpl_meta_link_closed(link);
     if (link == IAP2_LINK_USB) {
         pthread_mutex_lock(&g_lock);
         snprintf(g_result, sizeof(g_result), "%s", CPL_MSG_RESULT_IAP2_ENDED); /* the reason: logged above */
@@ -1193,7 +1170,7 @@ static void on_wl_rfcomm_ready(void *user, struct cp_stream *stream, const char 
     pthread_mutex_unlock(&g_lock);
     if (old)
         old->close(old);
-    LOGI(TAG, "wireless BT RFCOMM ready from %s", peer_mac ? peer_mac : "?");
+    LOGI(TAG, "wireless BT RFCOMM ready");
     status(CPL_MSG_WL_BT_CONNECTED);
     wake_worker();
 }
@@ -1201,14 +1178,14 @@ static void on_wl_rfcomm_ready(void *user, struct cp_stream *stream, const char 
 static void on_wl_rfcomm_closed(void *user, const char *peer_mac)
 {
     (void)user;
-    LOGI(TAG, "wireless BT RFCOMM closed (%s)", peer_mac ? peer_mac : "?");
+    (void)peer_mac;
+    LOGI(TAG, "wireless BT RFCOMM closed");
 }
 
 static void on_wl_sta_authorized(void *user, const uint8_t sta_mac[6])
 {
     (void)user;
-    LOGI(TAG, "wireless STA %02x:%02x:%02x:%02x:%02x:%02x authorized on 5 GHz AP",
-         sta_mac[0], sta_mac[1], sta_mac[2], sta_mac[3], sta_mac[4], sta_mac[5]);
+    LOGI(TAG, "wireless STA authorized on 5 GHz AP");
     pthread_mutex_lock(&g_lock);
     if (!g_sta_here || !g_sta_fresh || memcmp(g_sta, sta_mac, 6) != 0)
         g_sta_fresh = g_bt_waits_sta;
@@ -1222,8 +1199,7 @@ static void on_wl_sta_authorized(void *user, const uint8_t sta_mac[6])
 static void on_wl_sta_disconnected(void *user, const uint8_t sta_mac[6], int why)
 {
     (void)user;
-    LOGI(TAG, "wireless STA %02x:%02x:%02x:%02x:%02x:%02x disconnected (%s)",
-         sta_mac[0], sta_mac[1], sta_mac[2], sta_mac[3], sta_mac[4], sta_mac[5], ap_sta_gone_text(why));
+    LOGI(TAG, "wireless STA disconnected (%s)", ap_sta_gone_text(why));
     pthread_mutex_lock(&g_lock);
     if (memcmp(g_sta, sta_mac, 6) == 0)
         g_sta_here = 0;
@@ -1420,6 +1396,14 @@ static void send_location(const struct cpl_location *loc)
     }
 
     iap2_send_location(g_iap2, nmea);
+}
+
+/* Plugin: 1 dark, 0 light. The session loop tells the phone; a later session is told at its start. */
+static volatile int g_night = -1;
+void cicplay_night(int night)
+{
+    g_night = night;
+    wake_worker();
 }
 
 /* ---------------- input queue (plugin -> phone) ---------------- */
@@ -1635,37 +1619,21 @@ static void *worker(void *arg)
         struct sched_param sp;
         int policy = -1;
         pthread_getschedparam(pthread_self(), &policy, &sp);
-        /* Every libcicplay thread is created with the default attributes, so
-         * it runs at the priority of the HMI thread that called cicplay_start. */
+        /* Every libcicplay thread is created with the default attributes, so it runs at this thread's priority:
+         * CPL_SESSION_PRIO whichever of the plugin's threads called cicplay_start (the HMI thread has it). */
+#ifdef __QNXNTO__
+        if (sp.sched_priority != CPL_SESSION_PRIO) {
+            int was = sp.sched_priority;
+            sp.sched_priority = CPL_SESSION_PRIO;
+            int rc = pthread_setschedparam(pthread_self(), SCHED_RR, &sp);
+            pthread_getschedparam(pthread_self(), &policy, &sp);
+            LOGI(TAG, "worker priority %d -> %d, rc %d", was, sp.sched_priority, rc);
+        }
+#endif
         LOGI(TAG, "worker priority %d (policy %d), inherited by the receive threads", sp.sched_priority,
              policy);
     }
-    cp_net_quick_ack = access(CPL_DELACK_ON, F_OK) == 0   ? CP_NET_ACK_LWIP
-                       : access(CPL_ACKALL_ON, F_OK) == 0 ? CP_NET_ACK_EACH
-                                                          : CP_NET_ACK_TRANSFER;
-    cp_net_ack_every = 0;
-    {
-        FILE *f = fopen(CPL_ACKEVERY_TXT, "r");
-        int v = -1;
-        if (f) {
-            if (fscanf(f, "%d", &v) == 1 && v >= 0 && v <= 64)
-                cp_net_ack_every = v;
-            else
-                LOGW(TAG, "ackevery.txt ignored (not 0..64), using 0");
-            fclose(f);
-        }
-    }
-    cp_net_tx_thread = access(CPL_TXSYNC_ON, F_OK) != 0;
-    cp_net_tx_batch = access(CPL_TXBATCH_ON, F_OK) == 0 ? 16 : 1;
-    if (cp_net_quick_ack == CP_NET_ACK_LWIP)
-        LOGI(TAG, "TCP ACK: lwIP's delayed ACK (" CPL_DELACK_ON ")");
-    else if (cp_net_quick_ack == CP_NET_ACK_EACH)
-        LOGI(TAG, "TCP ACK: every data segment at once (" CPL_ACKALL_ON ")");
-    else if (cp_net_ack_every == 0)
-        LOGI(TAG, "TCP ACK: once at the end of each USB transfer (ackevery=0)");
-    else
-        LOGI(TAG, "TCP ACK: every %d data segments + at the end of each USB transfer (" CPL_ACKEVERY_TXT ")",
-             cp_net_ack_every);
+    LOGI(TAG, "TCP ACK: once at the end of each USB transfer");
 
     if (!(mfi = cp_mfi_local_load(CPL_MFI_DIR))) {
         snprintf(g_result, sizeof(g_result), "%s", CPL_MSG_RESULT_MFI_MISSING);
@@ -1686,6 +1654,17 @@ static void *worker(void *arg)
     ac.height_px = CPL_HEIGHT;
     ac.max_fps = CPL_FPS;
     {
+        char word[16];
+        FILE *f = fopen(CPL_DARK_TXT, "r");
+        int n = f ? (int)fread(word, 1, sizeof(word), f) : 0;
+        if (f)
+            fclose(f);
+        ac.automatic_look = dark_mode_of(word, n) != DARK_NEVER;
+        if (!ac.automatic_look)
+            g_night = -1;          /* what an earlier session was told is not for this one */
+        LOGI(TAG, "dark mode: %s", ac.automatic_look ? "on" : "never");
+    }
+    {
         FILE *f = fopen(CPL_FPS_TXT, "r");
         int v = 0;
         if (f) {
@@ -1696,17 +1675,7 @@ static void *worker(void *arg)
         LOGI(TAG, "maxFPS offered: %d%s", ac.max_fps, f ? " (" CPL_FPS_TXT ")" : "");
     }
     ac.media_output_latency_us = CPL_MEDIA_LATENCY_US;
-    {
-        FILE *f = fopen(CPL_MEDIA_LATENCY_TXT, "r");
-        int v = -1;
-        if (f) {
-            if (fscanf(f, "%d", &v) == 1 && v >= 0 && v <= 2000000)
-                ac.media_output_latency_us = v;
-            fclose(f);
-        }
-        LOGI(TAG, "media outputLatencyMicros offered: %d%s", ac.media_output_latency_us,
-             f ? " (" CPL_MEDIA_LATENCY_TXT ")" : "");
-    }
+    LOGI(TAG, "media outputLatencyMicros offered: %d", ac.media_output_latency_us);
     ac.view_areas[0].x = 0;
     ac.view_areas[0].y = 0;
     ac.view_areas[0].width = CPL_UI_WIDTH;
@@ -1726,26 +1695,12 @@ static void *worker(void *arg)
     g_rgb_offered = 1;
     cpr_set_stream_on(g_rgb_offered);
     /* The phone lays out for the 1280x480 panel. */
-    {
-        FILE *f = fopen(CPL_PHYSMM_TXT, "r");
-        int w = 0, h = 0;
-        ac.width_px = CPL_WIDE_WIDTH;
-        ac.view_areas[0].width = CPL_WIDE_WIDTH;
-        ac.width_mm = CPL_WIDE_MM_W;
-        ac.height_mm = CPL_WIDE_MM_H;
-        if (f) {
-            if (fscanf(f, "%d %d", &w, &h) == 2 && w >= 50 && w <= 2000 && h >= 20 && h <= 2000) {
-                ac.width_mm = w;
-                ac.height_mm = h;
-            } else {
-                LOGW(TAG, CPL_PHYSMM_TXT " ignored: want \"w h\" in mm (50..2000, 20..2000)");
-            }
-            fclose(f);
-        }
-        LOGI(TAG, "display offered %dx%d (native, L1), view area %dx%d, %dx%d mm%s", ac.width_px,
-             ac.height_px, ac.view_areas[0].width, ac.view_areas[0].height, ac.width_mm, ac.height_mm,
-             f ? " (" CPL_PHYSMM_TXT ")" : "");
-    }
+    ac.width_px = CPL_WIDE_WIDTH;
+    ac.view_areas[0].width = CPL_WIDE_WIDTH;
+    ac.width_mm = CPL_WIDE_MM_W;
+    ac.height_mm = CPL_WIDE_MM_H;
+    LOGI(TAG, "display offered %dx%d (native, L1), view area %dx%d, %dx%d mm", ac.width_px, ac.height_px,
+         ac.view_areas[0].width, ac.view_areas[0].height, ac.width_mm, ac.height_mm);
     /* iDrive, no touchscreen: declare the display knob-only (no touch) so iOS uses knob-navigation UI
      * (declaring touch alongside knob causes directional pushes to pan maps instead of moving focus). */
     ac.knob_primary = true;
@@ -1839,6 +1794,7 @@ static void *worker(void *arg)
     static const struct iap2_callbacks icb = {
         .on_stage = on_iap2_stage,
         .on_closed = on_iap2_closed,
+        .on_message = cpl_meta_on_iap2_message,
         .on_location_wanted = on_location_wanted,
     };
 
@@ -1848,8 +1804,10 @@ static void *worker(void *arg)
         status(CPL_MSG_WL_STARTING);
         rtl_qnx = cp_rtl_qnx_open(mono_ms() + 15000, cicplay_stopping, &wlan_usb, &bt_usb);
         if (!rtl_qnx || !wlan_usb) {
-            snprintf(g_result, sizeof(g_result), "%s", CPL_MSG_RESULT_WL_DONGLE);
-            status(CPL_MSG_WL_USB_ERROR);
+            if (!cicplay_stopping()) {   /* as below: the open ends early on a stop */
+                snprintf(g_result, sizeof(g_result), "%s", CPL_MSG_RESULT_WL_DONGLE);
+                status(CPL_MSG_WL_USB_ERROR);
+            }
             goto stop;
         }
         if (!bt_usb) { /* the phone gets the Wi-Fi's name and password over Bluetooth: without it nothing connects */
@@ -1877,16 +1835,18 @@ static void *worker(void *arg)
         wlcfg.airplay_came = on_wl_airplay_came;
         wlcfg.on_progress = on_wl_progress;
         wlcfg.user = &s;
+        wlcfg.cancelled = cicplay_stopping;
+        /* The AirPlay screen mirroring receiver runs beside CarPlay in every wireless session. */
         struct cp_mdns_extra mirror_mdns[2];
-        if (access(CPL_MIRROR_ON, F_OK) == 0) {
-            wlcfg.mdns_extra_count = mirror_start(&s, &ac, mirror_mdns);
-            wlcfg.mdns_extra = mirror_mdns;
-        }
+        wlcfg.mdns_extra_count = mirror_start(&s, &ac, mirror_mdns);
+        wlcfg.mdns_extra = mirror_mdns;
         wireless_ctx = cp_wireless_start(wlan_usb, bt_usb, &wlcfg);
         if (!wireless_ctx) {
-            snprintf(g_result, sizeof(g_result), CPL_MSG_RESULT_WL_FAILED,
-                     cp_wireless_failed_step());
-            status(CPL_MSG_WL_START_ERROR);
+            if (!cicplay_stopping()) {   /* a stop is no failure: no error text, the end says "stopped" */
+                snprintf(g_result, sizeof(g_result), CPL_MSG_RESULT_WL_FAILED,
+                         cp_wireless_failed_step());
+                status(CPL_MSG_WL_START_ERROR);
+            }
             goto stop;
         }
         pthread_mutex_lock(&g_lock);
@@ -1896,8 +1856,6 @@ static void *worker(void *arg)
         cp_wireless_page_phone(wireless_ctx, 1);
         status(CPL_MSG_WL_WAITING);
     } else {
-        if (access(CPL_MIRROR_ON, F_OK) == 0)
-            LOGW(TAG, CPL_MIRROR_ON ": screen mirroring needs the Wi-Fi dongle: not offered over the cable");
         status(cp_usb_qnx_dead() ? CPL_MSG_USB_RESTARTING : CPL_MSG_CONNECT_USB);
         cp_usb_qnx_on_restart(on_usb_restart);
         if (usb_iphone_open(NULL, CPL_STATE_DIR, 30000, &usb) < 0) {
@@ -1939,6 +1897,7 @@ static void *worker(void *arg)
     struct timespec last_idr = {0, 0};
     char phone[18] = "";
     int phone_used = 0;
+    int night_was = -1;
     int voice_was = 0, conn_was = 0, prompt_was = 0, pconn_was = 0, il_was_active = 0;
     struct cpu_mark cpu_a;
     cpu_read(&cpu_a);
@@ -2006,7 +1965,7 @@ static void *worker(void *arg)
         media_apply(&s);
         if (g_mirror && g_start_sent_ms && g_state == AIRPLAY_STATE_LISTENING &&
             mono_ms() - g_start_sent_ms > AIRPLAY_CONNECT_MS) {
-            LOGI(TAG, "no CarPlay for %d s: the session stays for screen mirroring (" CPL_MIRROR_ON ")",
+            LOGI(TAG, "no CarPlay for %d s: the session stays for screen mirroring",
                  AIRPLAY_CONNECT_MS / 1000);
             g_start_sent_ms = 0;
         }
@@ -2024,6 +1983,12 @@ static void *worker(void *arg)
             pthread_mutex_unlock(&g_lock);
             status(CPL_MSG_IPHONE_NO_CONNECT);
             break;
+        }
+        int night_now = g_night;
+        if (night_now >= 0 && night_now != night_was) {
+            night_was = night_now;
+            LOGI(TAG, "night mode %d: %s", night_now,
+                 airplay_set_night_mode(airplay, night_now != 0) == 0 ? "sent" : "kept for the session's start");
         }
         int voice_now = voice_busy(), conn_now = g_voice_conn;
         if (voice_now != voice_was) {
@@ -2152,9 +2117,13 @@ int cicplay_start(void)
 {
     pthread_attr_t a;
     pthread_t t;
-    if (g_busy)
-        return 1;
+    int busy;
+    pthread_mutex_lock(&g_lock);         /* called from the HMI thread and from the plugin's auto-open thread */
+    busy = g_busy;
     g_busy = 1;
+    pthread_mutex_unlock(&g_lock);
+    if (busy)
+        return 1;
     g_stop = 0;
     g_closed = 0;
     g_result[0] = 0;
@@ -2249,7 +2218,7 @@ void cicplay_prompt_connection(int on)
 int cicplay_dra300_probe(void)
 {
     struct dra_out_cfg c;
-    dra_cfg(&c);
+    dra_out_cfg_default(&c);
     return dra_out_probe(&c) == 0 ? 0 : -1;
 }
 
@@ -2375,5 +2344,7 @@ void cicplay_watch_stop(void)
 int cicplay_arrivals(void) { return (int)g_arrivals; }
 /* 1 if an Apple phone or RTL8821CU wireless dongle is attached now. */
 int cicplay_apple_present(void) { return cp_usb_qnx_apple_present() || cp_rtl_qnx_present(); }
+/* 1 if an Apple phone is attached by cable now (the dongle not counted): a Connect now goes wired. */
+int cicplay_wired_present(void) { return cp_usb_qnx_apple_present(); }
 /* 1 if USB hung in the last session: the next Connect restarts io-usb first. CPPlugin then connects again by itself. */
 int cicplay_usb_hung(void) { return cp_usb_qnx_dead(); }

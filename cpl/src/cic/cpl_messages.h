@@ -74,6 +74,18 @@
 #define CPL_MSG_PHONE_DISCONNECT_FIRST "Press Disconnect first"
 #define CPL_MSG_PHONE_HERE_ALREADY "Already connected"
 #define CPL_MSG_PHONE_NOT_SAVED "Could not be saved"
+/* ---- "Dark mode" page: its choices (the chosen one gets the mark) and the line under them ---- */
+#define CPL_MSG_DARK_NEVER "Never"
+#define CPL_MSG_DARK_LIGHTS "With lights on"
+#define CPL_MSG_DARK_NIGHT "At night"
+#define CPL_MSG_DARK_ALWAYS "Always"
+#define CPL_MSG_DARK_CHOSEN " (selected)"
+#define CPL_MSG_DARK_BEAM "Lights: "
+#define CPL_MSG_DARK_DAY "  Car: "
+#define CPL_MSG_DARK_IS_DAY "day"
+#define CPL_MSG_DARK_IS_NIGHT "night"
+#define CPL_MSG_DARK_UNKNOWN "not known"
+#define CPL_MSG_DARK_NEXT "From the next Connect"
 
 /* ---- Talking to the CIC ---- */
 #define CPL_MSG_CIC_NOT_RESPONDING_RETRY "Not responding, try again"
@@ -148,7 +160,7 @@
 #define CPL_MSG_STATE_DISCONNECTED "iPhone disconnected"
 #define CPL_MSG_USB_RESTARTING "Restarting USB..."
 #define CPL_MSG_NO_IPHONE "No iPhone"
-#define CPL_MSG_MFI_MISSING "Corrupt Install"
+#define CPL_MSG_MFI_MISSING "Invalid Certificate" /* MFi identity missing or not matching */
 #define CPL_MSG_NO_DSP_ROUTE "No picture: no DSP route"
 #define CPL_MSG_AIRPLAY_ERROR "Connection error"
 #define CPL_MSG_IAP2_ERROR "Connection error"
@@ -166,7 +178,7 @@
 
 /* ---- Why a session ended (shown when it ends) ---- */
 #define CPL_MSG_RESULT_IAP2_ENDED "iPhone disconnected"
-#define CPL_MSG_RESULT_MFI_MISSING "Corrupt Install"
+#define CPL_MSG_RESULT_MFI_MISSING "Invalid Certificate"
 #define CPL_MSG_RESULT_NO_DSP_ROUTE "No DSP route"
 #define CPL_MSG_RESULT_AIRPLAY "CarPlay failed to start"
 #define CPL_MSG_RESULT_WL_DONGLE "Wi-Fi dongle failed"

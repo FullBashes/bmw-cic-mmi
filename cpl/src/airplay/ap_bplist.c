@@ -1,11 +1,15 @@
 #include "ap_bplist.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #define MAX_DEPTH 32
-#define DUMP_DATA_BYTES 48
+#define MAX_NODES 65536   /* total objects a decode may materialise, independent of depth: a shared/looping
+                           * reference graph expands into a tree far larger than num_objects, so MAX_DEPTH
+                           * alone does not bound the work. 65536 is orders of magnitude over any real plist. */
 
 static struct ap_pl *node(enum ap_pl_type type)
 {
@@ -498,6 +502,7 @@ struct dec {
     size_t table;       /* offset table position */
     size_t num_objects;
     int offset_size, ref_size;
+    size_t *left;       /* remaining node budget, shared across the whole decode */
 };
 
 static bool dec_be(const struct dec *d, size_t pos, size_t size, uint64_t *out)
@@ -593,6 +598,9 @@ static char *key_text(const struct ap_pl *key)
 static struct ap_pl *dec_object(const struct dec *d, uint64_t index, int depth)
 {
     uint64_t off;
+    if (*d->left == 0)   /* node budget exhausted: reject rather than expand a crafted reference graph */
+        return NULL;
+    (*d->left)--;
     if (depth > MAX_DEPTH || index >= d->num_objects ||
         !dec_be(d, d->table + (size_t)index * (size_t)d->offset_size, (size_t)d->offset_size, &off) ||
         off >= d->len)
@@ -704,10 +712,51 @@ struct ap_pl *ap_bplist_decode(const uint8_t *buf, size_t len)
         return NULL;
     d.table = (size_t)table;
     d.num_objects = (size_t)num;
+    size_t budget = MAX_NODES;
+    d.left = &budget;
     return dec_object(&d, top, 0);
 }
 
 /* ---- text dump ---- */
+
+/* "name", "deviceName"... */
+static bool is_name_key(const char *key)
+{
+    size_t n = strlen(key);
+    return n >= 4 && strcasecmp(key + n - 4, "name") == 0 && strcmp(key, "osName") != 0;
+}
+
+/* Whether s[0..n) is a MAC address (n 17) or a UUID (n 36). */
+static bool is_identifier_at(const uint8_t *s, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        bool mark = n == 17 ? i % 3 == 2 : i == 8 || i == 13 || i == 18 || i == 23;
+        if (mark ? s[i] != (n == 17 ? ':' : '-') : !isxdigit(s[i]))
+            return false;
+    }
+    return true;
+}
+
+static bool is_identifier(const struct ap_pl *pl)
+{
+    return (pl->len == 17 || pl->len == 36) && is_identifier_at(pl->data, pl->len);
+}
+
+/* A string with a MAC address or a UUID in it (channelID "<MAC>-RCS-33"): each one as "-". */
+static void put_masked(struct out *o, const uint8_t *s, size_t n)
+{
+    size_t from = 0;
+    for (size_t i = 0; i < n; i++) {
+        size_t k = i + 36 <= n && is_identifier_at(s + i, 36) ? 36 : i + 17 <= n && is_identifier_at(s + i, 17) ? 17 : 0;
+        if (!k)
+            continue;
+        out_put(o, s + from, i - from);
+        out_put(o, "-", 1);
+        from = i + k;
+        i = from - 1;
+    }
+    out_put(o, s + from, n - from);
+}
 
 static void dump(struct out *o, const struct ap_pl *pl, int depth)
 {
@@ -733,15 +782,16 @@ static void dump(struct out *o, const struct ap_pl *pl, int depth)
         out_put(o, tmp, (size_t)snprintf(tmp, sizeof(tmp), "date(%g)", pl->real));
         break;
     case AP_PL_STRING:
+        if (is_identifier(pl)) {
+            out_put(o, "-", 1);
+            break;
+        }
         out_put(o, "\"", 1);
-        out_put(o, pl->data, pl->len);
+        put_masked(o, pl->data, pl->len);
         out_put(o, "\"", 1);
         break;
     case AP_PL_DATA:
-        out_put(o, tmp, (size_t)snprintf(tmp, sizeof(tmp), "<%zu:", pl->len));
-        for (size_t i = 0; i < pl->len && i < DUMP_DATA_BYTES; i++)
-            out_put(o, tmp, (size_t)snprintf(tmp, sizeof(tmp), "%02x", pl->data[i]));
-        out_put(o, pl->len > DUMP_DATA_BYTES ? "...>" : ">", pl->len > DUMP_DATA_BYTES ? 4 : 1);
+        out_put(o, tmp, (size_t)snprintf(tmp, sizeof(tmp), "<%zu bytes>", pl->len));
         break;
     case AP_PL_ARRAY:
     case AP_PL_DICT:
@@ -752,6 +802,10 @@ static void dump(struct out *o, const struct ap_pl *pl, int depth)
             if (pl->type == AP_PL_DICT) {
                 out_put(o, pl->keys[i], strlen(pl->keys[i]));
                 out_put(o, "=", 1);
+                if (is_name_key(pl->keys[i])) {
+                    out_put(o, "-", 1);
+                    continue;
+                }
             }
             dump(o, pl->items[i], depth + 1);
         }

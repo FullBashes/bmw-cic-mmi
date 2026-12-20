@@ -54,6 +54,7 @@ private:
 #include "cpl_i18n.h"
 #include "cpl_paths.h"
 #include "cpl_hmi_api.h"
+#include "dark_mode.h"
 
 /* QNX 6.3 libc (no C++ runtime headers available for this target). */
 extern "C" {
@@ -63,6 +64,7 @@ int close(int);
 int read(int, void*, unsigned int);
 int fsync(int);
 int unlink(const char*);
+int rename(const char*, const char*);
 int mkdir(const char*, int);
 int access(const char*, int);
 struct timespec { long tv_sec; long tv_nsec; };
@@ -84,6 +86,7 @@ int kill(int, int);
 int shm_open(const char*, int, ...);
 void* mmap(void*, unsigned int, int, int, int, long);
 int munmap(void*, unsigned int);
+int devctl(int, int, void*, unsigned int, int*);   /* <devctl.h>: returns 0 (EOK) or an errno value */
 int* __get_errno_ptr(void);
 }
 #define errno (*__get_errno_ptr())
@@ -111,6 +114,9 @@ enum {
     ACTION_PHONES = 610, ACTION_PHONE_ROW = 611, /* 611..616 */
     ACTION_PHONE_ADD = 617, ACTION_PHONE_CONNECT = 618, ACTION_PHONE_MAIN = 619, ACTION_PHONE_REMOVE = 620,
     PAGE_PHONES = 40, PAGE_PHONES_FIRST = 41, PAGE_PHONE = 50, PAGE_PHONE_FIRST = 51,
+    ACTION_DARK_PAGE = 390, ACTION_DARK_FIRST = 391,   /* 391..394: the modes of dark_mode.h in order */
+    MODEL_DARK_FIRST = 395, MODEL_DARK_LINE = 399,     /* 395..398: those buttons' texts */
+    PAGE_DARK = 30, PAGE_DARK_FIRST = 31, EVENT_DARK = 407,
     MODEL_STATUS = 382,
     MODEL_SCREEN = 386,
     MODEL_BTN_FIRST = 440,   /* 440..443: button labels, in CPL_W_BTN_* order */
@@ -129,6 +135,7 @@ enum {
 #include "cpl_hmi.cpp"
 #endif
 #include "ptt_stock.h"
+#include "cpl_auto_mark.h"
 
 /* ---------------- minimal shim helpers (NOR flash) ---------------- */
 static unsigned int sh_put_int(char* buf, unsigned int pos, int v) {
@@ -190,8 +197,8 @@ struct ShUiGuard {
 /* ---------------- page texts: UTF-8 in, UTF-16 out ---------------- */
 /* Translated texts are UTF-8 (cpl_i18n.h), but updateModel(unsigned, const char*) shows each byte as one Latin-1
  * character. So texts go out through updateModel(unsigned, const BasicString<unsigned short>&); it and the string's
- * constructor and destructor are HmiMain exports, found with dlsym (sh_wide_init). If one is missing, texts go out
- * as they are and the page stays English (sh_wide_ok 0). */
+ * constructor and destructor are HmiMain exports, found with dlsym (sh_wide_init). If one is missing (sh_wide_ok 0),
+ * texts go out as Latin-1, with the letters it lacks (Polish) written without their accents (sh_latin). */
 typedef void (*WideCtor)(void* self, const unsigned short* text);
 typedef void (*WideDtor)(void* self);
 typedef void (*WideUpdate)(bmw::PluginApp* app, unsigned model, const void* text);
@@ -220,16 +227,33 @@ static void sh_widen(const char* text, unsigned short* out, unsigned cap) {
     }
     out[n] = 0;
 }
+/* One UTF-16 unit as Latin-1; Polish letters lose their accent. */
+static char sh_latin(unsigned short c) {
+    static const unsigned short kFrom[16] = {0x104, 0x105, 0x106, 0x107, 0x118, 0x119, 0x141, 0x142,
+                                             0x143, 0x144, 0x15a, 0x15b, 0x179, 0x17a, 0x17b, 0x17c};
+    static const char kTo[] = "AaCcEeLlNnSsZzZz";
+    if (c < 0x100) return (char)c;
+    for (int i = 0; i < 16; ++i)
+        if (c == kFrom[i]) return kTo[i];
+    return '?';
+}
 static void sh_ui(void* a, unsigned m, const char* v) {
     if (!a) return;
     bmw::PluginApp* app = static_cast<bmw::PluginApp*>(a);
     if (!v) v = "";
     unsigned short w[400];
     int wide = sh_wide_ok;
-    if (wide) sh_widen(v, w, sizeof w / sizeof w[0]);
+    sh_widen(v, w, sizeof w / sizeof w[0]);
+    if (!wide) {
+        char b[sizeof w / sizeof w[0]];
+        unsigned n = 0;
+        do b[n] = sh_latin(w[n]); while (w[n++]);
+        ShUiGuard g;
+        app->updateModel(m, b);
+        return;
+    }
     union { void* p; unsigned long margin[4]; } str;   /* the string object is one pointer; the rest is margin */
     ShUiGuard g;                                        /* made, sent and freed under the same lock */
-    if (!wide) { app->updateModel(m, v); return; }
     sh_wide_ctor(&str, w);
     sh_wide_update(app, m, &str);
     sh_wide_dtor(&str);
@@ -277,7 +301,10 @@ static int sh_parcel_text(const bmw::Parcel& parcel, char* text, unsigned cap) {
     return w != 0;
 }
 
+static void sh_language_request(void* app);
+/* From libcicplay's Connect (HMI thread), also the one auto-open makes, where no page has been opened yet. */
 static void sh_location_activate(void* app) {
+    sh_language_request(app);
     if (g_vd.ok && app) g_vd.activate(static_cast<bmw::PluginApp*>(app), DATA_LOCATION, true);
 }
 
@@ -332,7 +359,7 @@ static int load_hmi(void* app) {
 #ifdef CPL_HMI_HOST_TEST
         const cpl_hmi_ops* ops = cicplay_hmi_bind(&host);
         if (ops && ops->version == CPL_HMI_API_VERSION) {
-            sh_hmi = ops; ok = 1; sh_hmi_lang = &cicplay_hmi_lang; sh_hmi_status = &cicplay_hmi_status;
+            sh_hmi_lang = &cicplay_hmi_lang; sh_hmi_status = &cicplay_hmi_status; sh_hmi = ops; ok = 1;
         }
 #else
         if (!sh_file_exists(CPL_LIB)) { sh_clog("install: " CPL_LIB " missing"); sh_status(app, CPL_MSG_LIB_MISSING); }
@@ -343,9 +370,9 @@ static int load_hmi(void* app) {
                 HmiBindFn bind = (HmiBindFn)dlsym(h, "cicplay_hmi_bind");
                 const cpl_hmi_ops* ops = bind ? bind(&host) : 0;
                 if (ops && ops->version == CPL_HMI_API_VERSION) {
-                    sh_hmi = ops; ok = 1;
                     sh_hmi_lang = (HmiLangFn)dlsym(h, "cicplay_hmi_lang");
                     sh_hmi_status = (HmiStatusFn)dlsym(h, "cicplay_hmi_status");
+                    sh_hmi = ops; ok = 1;   /* last: onLanguage uses the two as soon as it is set */
                 }
                 else { sh_clog("install: libcicplay's cicplay_hmi_bind missing or another API version"); sh_status(app, CPL_MSG_LIB_INCOMPATIBLE); }
             }
@@ -526,12 +553,55 @@ static bool onTuiVideoParcel(void*, const bmw::Parcel& p) {
     return false;
 }
 
+/* ---------------- "Dark mode" page ---------------- */
+static int sh_dark_mode() {
+    char t[16]; int f = open(CPL_DARK_TXT, 0 /* O_RDONLY */), n = f < 0 ? 0 : read(f, t, sizeof t);
+    if (f >= 0) close(f);
+    return dark_mode_of(t, n);
+}
+/* Written beside the old one first: a power cut leaves one or the other. */
+static int sh_dark_save(int mode) {
+    const char* w = dark_word(mode); int n = 0, ok;
+    while (w[n]) ++n;
+    int f = open(CPL_DARK_TXT ".new", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (f < 0) return 0;
+    ok = write(f, w, n) == n; fsync(f); close(f);
+    return ok && rename(CPL_DARK_TXT ".new", CPL_DARK_TXT) == 0;
+}
+static void sh_dark_show(void* app, int mode) {
+    static const char* const kText[DARK_MODES] = {CPL_MSG_DARK_NEVER, CPL_MSG_DARK_LIGHTS, CPL_MSG_DARK_NIGHT, CPL_MSG_DARK_ALWAYS};
+    for (int m = 0; m < DARK_MODES; ++m) {
+        char b[64]; unsigned n = sh_put_str(b, 0, kText[m]);
+        if (m == mode) n = sh_put_str(b, n, CPL_MSG_DARK_CHOSEN);
+        b[n] = 0; sh_ui(app, MODEL_DARK_FIRST + m, b);
+    }
+    if (sh_hmi) sh_hmi->on_dark(app, mode);
+}
+static bool onDarkFocus(void* obj, const KeyMap&) { sh_dark_show(obj, sh_dark_mode()); return false; }
+static bool onDarkParcel(void* obj, const bmw::Parcel&) { sh_dark_show(obj, sh_dark_mode()); return false; }
+static bool onDarkPage(void* obj, const bmw::Parcel&) {
+    sh_dark_show(obj, sh_dark_mode());
+    sh_trigger_event(obj, EVENT_DARK);
+    return true;
+}
+static bool dark_choose(void* obj, int mode) {
+    int ok = sh_dark_save(mode);
+    sh_clog_val("dark mode chosen (0 never, 1 with the lights, 2 at night, 3 always)", mode);
+    if (!ok) sh_clog("dark mode: could not be saved");
+    sh_dark_show(obj, ok ? mode : sh_dark_mode());
+    return true;
+}
+static bool onDarkNever(void* obj, const bmw::Parcel&) { return dark_choose(obj, DARK_NEVER); }
+static bool onDarkLights(void* obj, const bmw::Parcel&) { return dark_choose(obj, DARK_WITH_LIGHTS); }
+static bool onDarkNight(void* obj, const bmw::Parcel&) { return dark_choose(obj, DARK_AT_NIGHT); }
+static bool onDarkAlways(void* obj, const bmw::Parcel&) { return dark_choose(obj, DARK_ALWAYS); }
+
 /* ---------------- mmi.language (RHMI request model 431) ---------------- */
-/* Registered and read like vehicle.location (onLocation). Asked for once, when the page first opens or on Connect;
- * the CIC then sends it again whenever the language is changed. */
+/* Registered and read like vehicle.location (onLocation). Asked for when the page opens and on Connect (also
+ * auto-open's), until a number has come; the CIC then sends it again whenever the language is changed. */
 typedef bool (*ReadU32)(const bmw::Parcel*, unsigned*);
 static ReadU32 sh_read_u32 = 0;
-static int sh_lang_model = 0;   /* 1 handler added, 2 asked for */
+static int sh_lang_model = 0;   /* 1 handler added */
 /* The number in an update: readUInt32 first; if that is missing or gives nothing, the update read as text (as
  * vehicle.location is) with the number in decimal digits. */
 static bool onLanguage(void* obj, const bmw::Parcel& parcel) {
@@ -547,20 +617,33 @@ static bool onLanguage(void* obj, const bmw::Parcel& parcel) {
         if (!logged_unreadable) { logged_unreadable = 1; sh_clog("mmi.language unreadable"); }
         return true;
     }
-    if ((int)cic == sh_cic_lang || !sh_wide_ok) return true;
+    if ((int)cic == sh_cic_lang) return true;
     sh_cic_lang = (int)cic;
     sh_lang = cpl_lang_from_cic((int)cic);
     sh_clog_val("mmi.language", (int)cic);
+    sh_clog_val("page language (0 en, 1 de, 2 fr, 3 it, 4 es, 5 nl, 6 pt, 7 pl)", sh_lang);
     if (!obj) return true;
     sh_buttons(obj);
     if (!sh_hmi) sh_status_line_pre(obj);
     else if (sh_hmi_lang) sh_hmi_lang((int)cic);   /* libcicplay re-sends the settings line and the newest status */
+    sh_clog_val("page texts sent again, UTF-16", sh_wide_ok);
     return true;
 }
+/* HMI thread. A request can go unanswered (at CIC start the page may open before HmiMain has the value), so it is made
+ * again, at least 2 s later and 12 times at most. The first is repeated as it is; from the third on the model is
+ * switched off first, in case HmiMain ignores a request for one that is on. Never once a number has come. */
 static void sh_language_request(void* app) {
-    if (sh_lang_model != 1 || !app) return;
-    sh_lang_model = 2;
-    g_vd.activate(static_cast<bmw::PluginApp*>(app), DATA_LANGUAGE, true);
+    static int tries = 0;
+    static long last_ms = 0;
+    if (!sh_lang_model || sh_cic_lang || !app || tries >= 12) return;
+    long now = sh_mono_ms();
+    if (tries && (unsigned long)(now - last_ms) < 2000UL) return;
+    last_ms = now;
+    ++tries;
+    sh_clog_val("mmi.language: none yet, asked for, try", tries);
+    bmw::PluginApp* a = static_cast<bmw::PluginApp*>(app);
+    if (tries > 2) g_vd.activate(a, DATA_LANGUAGE, false);
+    g_vd.activate(a, DATA_LANGUAGE, true);
 }
 
 /* ---------------- "Phones" pages: all in libcicplay (cpl_hmi.cpp) ---------------- */
@@ -574,6 +657,7 @@ template <int What> static bool onPhonesParcel(void* obj, const bmw::Parcel&) { 
 
 static void sh_page_open(void* obj) {
     sh_language_request(obj);
+    sh_clog_val("page opened, in language", sh_lang);
     sh_buttons(obj);
     if (sh_hmi) sh_hmi->on_page_open(obj); else sh_status_line_pre(obj);
 }
@@ -595,7 +679,7 @@ static bool onAuto(void* obj, const bmw::Parcel&) {
     if (sh_hmi) { sh_hmi->on_auto(obj); return true; }
     int is_off = sh_file_exists(CPL_AUTO_OFF) || sh_file_exists(CPL_AUTO_MARK);
     if (is_off) {
-        unlink(CPL_AUTO_MARK); unlink(CPL_AUTO_OFF);
+        unlink(CPL_AUTO_MARK); unlink(CPL_AUTO_RETRY); unlink(CPL_AUTO_OFF);
         sh_ao_lib_failed = 0; sh_ao_state_pre = 0;
         sh_clog("Auto-open on");
     } else {
@@ -643,6 +727,7 @@ static void key_handlers(bmw::PluginApp* app) {
     if (add_map && add_map_sub) {
         KeyHandler keys = {app, &onKeys}, focus = {app, &onFocus}, vis = {app, &onVisible}, page = {app, &onPageFocus};
         KeyHandler list = {app, &onPhonesFocus<CPL_PHONES_SHOW>}, one = {app, &onPhonesFocus<CPL_PHONE_SHOW>};
+        KeyHandler keys = {app, &onKeys}, focus = {app, &onFocus}, vis = {app, &onVisible}, page = {app, &onPageFocus}, dark = {app, &onDarkFocus};
         add_map(app, CP_KEYS, keys);
         add_map_sub(app, CP_SCREEN, 1, focus);
         add_map_sub(app, CP_SCREEN, CP_EVENT_VISIBLE, vis);
@@ -652,6 +737,8 @@ static void key_handlers(bmw::PluginApp* app) {
         add_map_sub(app, PAGE_PHONES_FIRST, 1, list);
         add_map_sub(app, PAGE_PHONE, 1, one);
         add_map_sub(app, PAGE_PHONE_FIRST, 1, one);
+        add_map_sub(app, PAGE_DARK, 1, dark);
+        add_map_sub(app, PAGE_DARK_FIRST, 1, dark);
         sh_clog("key handlers: addHandlerWithMap");
         return;
     }
@@ -662,6 +749,7 @@ static void key_handlers(bmw::PluginApp* app) {
     h.stub = &onPageParcel; app->addHandler(PAGE_MAIN, 1, h); app->addHandler(PAGE_MAIN_FIRST, 1, h);
     h.stub = &onPhonesParcel<CPL_PHONES_SHOW>; app->addHandler(PAGE_PHONES, 1, h); app->addHandler(PAGE_PHONES_FIRST, 1, h);
     h.stub = &onPhonesParcel<CPL_PHONE_SHOW>; app->addHandler(PAGE_PHONE, 1, h); app->addHandler(PAGE_PHONE_FIRST, 1, h);
+    h.stub = &onDarkParcel; app->addHandler(PAGE_DARK, 1, h); app->addHandler(PAGE_DARK_FIRST, 1, h);
     sh_clog_val("key handlers: Parcel (no addHandlerWithMap), readers found", g_parcel_u8 && g_parcel_avail);
 }
 
@@ -714,7 +802,7 @@ static int ptt_stock_write() {
 }
 
 /* ---------------- early-boot nosvs.on + auto-open thread ---------------- */
-/* Runs at ~9-10 s after boot (before CPL_AUTO_DELAY_S and well before iSpeech starts). */
+/* Runs at ~9-10 s after boot (before the auto-open thread's wait and well before iSpeech starts). */
 static void nosvs_apply() {
     if (!sh_file_exists(CPL_NOSVS_ON)) return;
     if (!sh_file_exists(CPL_AUXSRC)) { sh_clog("nosvs.on: auxsrc not on the CIC"); return; }
@@ -737,34 +825,140 @@ static void nosvs_apply() {
     }
 }
 
+/* ---------------- early io-usb ---------------- */
+/* The CIC's process starter runs io-usb in its package CPL_STARTER_PKG, which the CIC's start manager asks for only
+ * once the navigation map is ready (~33 s into a CIC start; io-usb's device ~39 s). With Auto-open on, the auto-open
+ * thread makes that same request itself, as its first step (~10 s); the start manager's own request later finds the
+ * package running. The starter's client interface on CPL_STARTER_START: devctl STARTER_PACKAGE_COUNT
+ * (out: u32), devctl STARTER_PACKAGE_INFO (STARTER_INFO_BYTES; in: u32 index at +0; out: +0 requested state,
+ * +4 current state, +8 name), and a request = write {u32 command, u32 package index}. Requests are global (anyone's
+ * stop would stop it): only STARTER_RUN is ever written. Each call is answered at once by the starter, and this runs on
+ * the auto-open thread, never on HmiMain's. */
+static const unsigned STARTER_PACKAGE_COUNT = 0x40040504u, STARTER_PACKAGE_INFO = 0xC5180507u;
+enum { STARTER_INFO_BYTES = 0x518, STARTER_NAME_AT = 8, STARTER_NAME_MAX = 256, STARTER_MAX_PACKAGES = 512,
+       STARTER_RUN = 2, STARTER_POST_STARTING = 4 };
+enum { EARLY_NOT_ASKED, EARLY_REQUESTED, EARLY_RUNNING, EARLY_FAILED };
+static int sh_usb_logged = 0;
+static void early_log(const char* code_text, int a, const char* b_tag, int b) {
+    if (!sh_logs) return;
+    char m[200]; unsigned n = sh_put_str(m, 0, code_text);
+    if (a >= 0) n = sh_put_int(m, n, a);
+    if (b_tag) { n = sh_put_str(m, n, b_tag); n = sh_put_int(m, n, b); }
+    m[n] = 0;
+    sh_clog(m);
+}
+/* io-usb's device seen for the first time (each second of the auto-open thread until libcicplay is loaded). */
+static void early_usb_seen() {
+    if (sh_usb_logged || !sh_file_exists(CPL_IO_USB)) return;
+    sh_usb_logged = 1;
+    early_log("[cpl.iousb.up] io-usb up", -1, 0, 0);
+}
+static int early_find(int fd, unsigned* index, unsigned* requested, unsigned* state) {
+    static unsigned info[STARTER_INFO_BYTES / 4];   /* static: 1.3 KB kept off the thread's stack (used once) */
+    unsigned count = 0;
+    int rc = devctl(fd, (int)STARTER_PACKAGE_COUNT, &count, sizeof count, 0);
+    if (rc != 0 || !count || count > STARTER_MAX_PACKAGES) {
+        early_log("[cpl.iousb.count_failed] early io-usb: no package count, rc=", rc, " count=", (int)count);
+        return EARLY_FAILED;
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        for (unsigned k = 0; k < STARTER_INFO_BYTES / 4; ++k) info[k] = 0;
+        info[0] = i;
+        rc = devctl(fd, (int)STARTER_PACKAGE_INFO, info, STARTER_INFO_BYTES, 0);
+        if (rc != 0) { early_log("[cpl.iousb.info_failed] early io-usb: no package info for index ", (int)i, " rc=", rc); return EARLY_FAILED; }
+        const char* name = (const char*)info + STARTER_NAME_AT;
+        const char* want = CPL_STARTER_PKG;
+        unsigned k = 0;
+        while (k < STARTER_NAME_MAX && want[k] && name[k] == want[k]) ++k;
+        if (want[k] || k >= STARTER_NAME_MAX || name[k]) continue;
+        *index = i; *requested = info[0]; *state = info[1];
+        return EARLY_REQUESTED;
+    }
+    early_log("[cpl.iousb.not_found] early io-usb: no " CPL_STARTER_PKG " among packages: ", (int)count, 0, 0);
+    return EARLY_FAILED;
+}
+/* EARLY_REQUESTED: the run request was written (the only case in which the auto-open thread shortens its wait). */
+static int early_request() {
+    if (sh_file_exists(CPL_AUTO_OFF) || sh_file_exists(CPL_AUTO_MARK)) {
+        early_log("[cpl.iousb.not_asked] early io-usb: not asked, Auto-open is off", -1, 0, 0);
+        return EARLY_NOT_ASKED;
+    }
+    int fd = open(CPL_STARTER_START, O_WRONLY);
+    if (fd < 0) { early_log("[cpl.iousb.open_failed] early io-usb: open " CPL_STARTER_START " failed, errno=", errno, 0, 0); return EARLY_FAILED; }
+    unsigned idx = 0, requested = 0, state = 0;
+    int r = early_find(fd, &idx, &requested, &state), e = -1;
+    const char* said = 0;
+    if (r == EARLY_REQUESTED) {
+        if (state == STARTER_RUN || state == STARTER_POST_STARTING) { r = EARLY_RUNNING; said = "[cpl.iousb.running] -> already running"; }
+        else if (requested == STARTER_RUN) { r = EARLY_RUNNING; said = "[cpl.iousb.running] -> already requested"; }
+        else {
+            unsigned req[2]; req[0] = STARTER_RUN; req[1] = idx;
+            if (write(fd, req, sizeof req) == (int)sizeof req) said = "[cpl.iousb.requested] -> requested";
+            else { e = errno; r = EARLY_FAILED; said = "[cpl.iousb.write_failed] -> request failed, errno="; }
+        }
+    }
+    close(fd);
+    if (said && sh_logs) {
+        /* "[code] early io-usb: FOURTH_PHASE index N state S -> what": the code first, as on every coded line */
+        const char* what = said; while (*what && *what != ' ') ++what;
+        char m[160]; unsigned n = 0;
+        for (const char* p = said; p < what; ++p) m[n++] = *p;
+        n = sh_put_str(m, n, " early io-usb: " CPL_STARTER_PKG " index "); n = sh_put_int(m, n, (int)idx);
+        n = sh_put_str(m, n, " state "); n = sh_put_int(m, n, (int)state); n = sh_put_str(m, n, what); m[n] = 0;
+        early_log(m, e, 0, 0);
+    }
+    return r;
+}
+
+/* The marker of an automatic start that the last CIC run did not finish (cpl_paths.h). 1: taken for a crash, the marker
+ * stays and Auto-open is off. 0: no marker, or the first one cut short: it is taken away and Auto-open goes on.
+ * CPL_AUTO_RETRY is on the HDD before the marker goes: cut short in between, the next CIC start finds both, so off. */
+static int sh_auto_crash() {
+    static int judged = 0;
+    if (!sh_file_exists(CPL_AUTO_MARK)) return 0;
+    if (judged) return 1;
+    judged = 1;
+    if (auto_mark_core_new()) { sh_clog("[cpl.auto.crash] auto-open: HmiMain crashed during the last automatic start -> off"); return 1; }
+    if (sh_file_exists(CPL_AUTO_RETRY)) { sh_clog("[cpl.auto.unfinished] auto-open: two automatic starts in a row did not finish -> off"); return 1; }
+    if (!sh_touch(CPL_AUTO_RETRY, 1) || unlink(CPL_AUTO_MARK) != 0) {
+        sh_clog_val("[cpl.auto.retry_failed] auto-open: autostart.run not replaced -> off, errno", errno);
+        return 1;
+    }
+    sh_clog("[cpl.auto.retry] auto-open: the last automatic start did not finish (CIC switched off?), trying once more");
+    return 0;
+}
+
 static void* ao_thread(void*) {
+    sh_auto_crash();   /* first: early_request() asks for nothing while the marker is there */
+    int early = early_request();   /* asks nothing (logged) while Auto-open is off */
     int ptt_ok = ptt_stock_write();
     nosvs_apply();
-    for (int i = 0; i < CPL_AUTO_DELAY_S && !g_ao_quit; ++i) {
+    /* The wait lets HmiMain finish its own start before libcicplay is loaded and a Connect can be posted. With io-usb
+       asked for early it is cut to CPL_AUTO_EARLY_DELAY_S: io-usb then comes ~5 s after create, the default wait would
+       throw that gain away. */
+    int delay = early == EARLY_REQUESTED ? CPL_AUTO_EARLY_DELAY_S : CPL_AUTO_DELAY_S;
+    for (int i = 0; i < delay && !g_ao_quit; ++i) {
         sleep(1);
+        early_usb_seen();
         if (!ptt_ok) ptt_ok = ptt_stock_write();           /* /mnt/hbdebug not there yet */
     }
     if (g_ao_quit || !sh_app) return 0;
-    int waiting = 0, crash_logged = 0;
+    /* Again, should the HDD not have been there at create: with Connect pressed already the loop below is skipped, and
+       ao_loop only looks whether the marker is there. */
+    sh_auto_crash();
     while (!g_ao_quit && sh_app && !sh_hmi) {
-        int crash = sh_file_exists(CPL_AUTO_MARK);
+        int crash = sh_auto_crash();
         int off = sh_file_exists(CPL_AUTO_OFF);
-        if (crash && !crash_logged) {
-            crash_logged = 1;
-            sh_clog("auto-open: autostart.run left by an unfinished automatic start -> off");
-        }
         int st = crash ? 3 : off ? 2 : sh_ao_lib_failed ? 5 : 0;
+        early_usb_seen();
+        /* Not only once io-usb is up: loading takes about 2 s while the CIC starts, and is done by then. Its loop waits
+           for io-usb. */
         if (!crash && !off && !sh_ao_lib_failed) {
-            if (!sh_file_exists(CPL_IO_USB)) {
-                if (!waiting) { waiting = 1; sh_clog("auto-open: waiting for io-usb"); }
-            } else {
-                waiting = 0;
-                if (load_hmi(0)) break;
-                sh_ao_lib_failed = 1;
-                sh_clog("auto-open: libcicplay not usable");
-                st = 5;
-            }
-        } else waiting = 0;
+            if (load_hmi(0)) { sh_clog("auto-open: libcicplay loaded"); break; }
+            sh_ao_lib_failed = 1;
+            sh_clog("auto-open: libcicplay not usable");
+            st = 5;
+        }
         if (st != sh_ao_state_pre) { sh_ao_state_pre = st; sh_status_line_pre(sh_app); }
         sleep(1);
     }
@@ -780,6 +974,7 @@ extern "C" void* cpl_create(bmw::IDispatcher& dispatcher, const char* name,
     bmw::PluginApp* app = new bmw::PluginApp(dispatcher, bmw::BasicString<char>(name), dependencies, parameters);
     if (!app) return 0;
     sh_logs = sh_file_exists(CPL_LOGS_ON);
+    if (sh_logs) mkdir(CPL_LOGDIR, 0755);   /* not there before the first Connect: the lines below would be lost */
     sh_add(app, ACTION_CONNECT, &onConnect);
     sh_add(app, ACTION_DISCONNECT, &onDisconnect);
     sh_add(app, ACTION_AUTO, &onAuto);
@@ -795,6 +990,11 @@ extern "C" void* cpl_create(bmw::IDispatcher& dispatcher, const char* name,
     sh_add(app, ACTION_PHONE_CONNECT, &onPhones<CPL_PHONE_CONNECT>);
     sh_add(app, ACTION_PHONE_MAIN, &onPhones<CPL_PHONE_MAIN>);
     sh_add(app, ACTION_PHONE_REMOVE, &onPhones<CPL_PHONE_REMOVE>);
+    sh_add(app, ACTION_DARK_PAGE, &onDarkPage);
+    sh_add(app, ACTION_DARK_FIRST + DARK_NEVER, &onDarkNever);
+    sh_add(app, ACTION_DARK_FIRST + DARK_WITH_LIGHTS, &onDarkLights);
+    sh_add(app, ACTION_DARK_FIRST + DARK_AT_NIGHT, &onDarkNight);
+    sh_add(app, ACTION_DARK_FIRST + DARK_ALWAYS, &onDarkAlways);
     key_handlers(app);
     ptt_stock_capture(dlopen(0, 2));
     location_init(app);
@@ -805,7 +1005,7 @@ extern "C" void* cpl_create(bmw::IDispatcher& dispatcher, const char* name,
     sh_app = app;
     capture_hmi_pu();
     g_ao_quit = 0;
-    sh_spawn(&ao_thread);     /* runs nosvs_apply(), then sleeps CPL_AUTO_DELAY_S */
+    sh_spawn(&ao_thread);     /* asks for io-usb early (Auto-open on), runs nosvs_apply(), then waits */
     return app;
 }
 
