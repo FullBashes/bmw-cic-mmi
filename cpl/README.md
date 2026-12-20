@@ -82,12 +82,16 @@ Wireless CarPlay needs a USB Wi-Fi + Bluetooth dongle with the Realtek **RTL8821
 T2UB Nano. Other RTL8821CU Wi-Fi + Bluetooth dongles should work but are untested. Dongles with other Realtek chips
 (RTL8811CU, RTL8812BU, RTL8188 and so on) are not supported.
 
+While wireless CarPlay runs, the logs can be fetched without the stick: open `http://192.168.50.1/logs` in the phone's
+browser. They contain the CarPlay Wi-Fi password and the phone's identifiers.
+
 ## Button remapping (`CPLSET/buttons.txt`)
 
 See [`CPLSET/buttons.txt`](stick/CPLSET/buttons.txt) on the USB stick. Defaults:
 
 - **iDrive hardkeys** (active while CarPlay is on screen and not under camera/PDC): `menu` (default `home`), `option` (`cic_home`), `media` / `cd` (`now_playing`), `radio` (`stock`), `tel` (`phone`), `nav` (`maps`).
-- **Steering wheel / center stack**: `mfl_voice` / `ptt` (`siri`), `mfl_tel` (`call`), `mfl_skip` (`skip`), `panel_skip` (`skip`), `mfl_wheel` / `wheel` (F-series steering-wheel scroll wheel turned, `list` = BMW's track list in the cluster, previous / song title / next, turn to choose and push to do it; `skip` = one track a flick; or `stock`), `mfl_wheel_press` / `wheel_press` (its short push, on the release: `play_pause` or any single-button action). While CarPlay audio is the source, the skip keys and the scroll wheel are CarPlay's alone (the car does not react to them, and a long push of the scroll wheel does nothing); on any other source they are the car's. A scroll wheel push set to a non-media action (e.g. `select`) is CarPlay's whenever that action is, like the other steering-wheel buttons.
+- **NAV outside CarPlay**: `nav_outside` (default `stock`) is the NAV hardkey while a CarPlay session runs but CarPlay is not on screen (CIC menus, radio, ...): `maps`, `now_playing`, `phone` or `music` opens that CarPlay screen in place of BMW navigation; `stock` keeps BMW navigation. Inside BMW navigation NAV stays BMW's (map / menu), not under camera/PDC either, and without a session NAV is always BMW's. On other screens the plugin finds, in HmiMain's own code, the two calls the main menu's NAV function makes to open the navigation, and takes only those (`nav_outside (main menu)` in the log; if they are not found NAV stays BMW's).
+- **Steering wheel / center stack**: `mfl_voice` / `ptt` (`siri`), `mfl_tel` (`call`), `mfl_skip` (`skip`), `panel_skip` (`skip`), `mfl_wheel` / `wheel` (F-series steering-wheel scroll wheel turned, `list` = BMW's track list in the cluster, previous / song title / next, turn to choose and push to do it; `skip` = one track a flick, `mfl_wheel_inverted=1` swaps up and down, default `0`; or `stock`), `mfl_wheel_press` / `wheel_press` (its short push, on the release: `play_pause` or any single-button action). While CarPlay audio is the source, the skip keys and the scroll wheel are CarPlay's alone (the car does not react to them, and a long push of the scroll wheel does nothing); on any other source they are the car's. A scroll wheel push set to a non-media action (e.g. `select`) is CarPlay's whenever that action is, like the other steering-wheel buttons.
 - **Actions**: `stock` (pass through to CIC), `home`, `back`, `select` (the knob's push), `cic_home` (leave CarPlay to CIC Main Menu), `maps`, `now_playing`, `phone`, `music`, `siri`, `play_pause`, `play`, `pause`, `next`, `prev`, `call` (answer/end active call even when hidden, else CarPlay Phone), `call_only` (answer/end calls, else stock CIC), `call_accept`, `call_end`, `mute`, `skip` (`mfl_skip` / `panel_skip` / `mfl_wheel` only), and `list` (`mfl_wheel` only).
 
 If `CHmiApplicationManager` cannot be resolved at runtime, `menu` and any `cic_home` binding stay stock CIC so you cannot be stranded without a CIC Main Menu button.
@@ -177,6 +181,26 @@ off, ...`). In practice the checks hold in `B1107-501-1123B` and in a build with
 reports and logs from other builds and other instrument clusters are welcome. With `CPLSET/arrows-test.on` a left arrow
 with "2" and then a right arrow with "1" show for 12 seconds each after a Connect, without a route: a test of the
 channel that needs no drive.
+
+## CIC messages over CarPlay
+
+An empty file `popups.on` in `CPLSET/` on the stick lets the CIC's own popups (Check Control messages, "Ignition
+switched on!", an incoming call) show over CarPlay. It is a switch like `mirror.on`: the installer copies it to
+`/mnt/hbdebug/cpl/` and removes it from there when the stick no longer has it. Off by default. While it is on and a
+CarPlay session is on screen:
+
+- HmiMain's menu layer stays shown above the CarPlay picture, so its popups draw over it.
+- Page 410 is put in the stock TerminalUI's whole-screen mode (`TERMINALUI_FULLSCREEN`, RHMI property 13 of the
+  terminalUI component), so HmiMain draws no left column, title, status bar or split-screen tab around it.
+- In that mode the stock TerminalUI background (`CPeerL6ToolTUIBackground`) would draw two side panels over CarPlay.
+  The plugin hooks that class's vtable in HmiMain's writable data (no code is patched) so that it neither loads nor
+  paints them. HmiMain calls these methods through the class's second base, so both parts of the vtable group are
+  hooked; before writing, the plugin checks every entry and the thunks' targets, and leaves everything as it is if
+  one does not match. Tried in a car on B1107-501-1121A; the layout is the same in B1107-501-1123C, B1107-501-1123S,
+  B1203-490-1135A and B1203-490-1215A.
+- MENU then reaches the page too and does what `buttons.txt` says (default `home`); `option` (`cic_home`) leaves.
+
+Known: the picture may flicker once just after it appears. Off, none of this runs and nothing of HmiMain is hooked.
 
 ## Languages
 

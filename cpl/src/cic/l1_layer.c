@@ -115,6 +115,8 @@ static struct {
     int nopic;                       /* surfaces made, no DSP picture in them yet: a take waits for the first */
     int last_list_28;                /* HmiMain's latest list on display 0 had cid 28 */
     int disable_pending;             /* the hand-back's gf_layer_update failed: tried again in l1_tick */
+    int keep_cid;                    /* l1_keep_list: the plugin's menu layer over L1, HmiMain's lists not shown */
+    unsigned long kept;              /* HmiMain's lists not shown for it */
     long long last28_ms, last_no28_ms, last_assert_ms, retry_ms;
     int front;
     uint32_t ycc;
@@ -828,6 +830,22 @@ static int l1_show_hook(int *cids, int n, int display)
         pthread_mutex_unlock(&g_l1m);
         return L1S.real_show(cids, n, display);
     }
+    /* popups.on (as4/bmw-cic-mmi 094bfe0): each of HmiMain's lists while L1 is ours garbled the picture for a frame
+     * or two until the re-assert; the plugin's list with the menu layer over L1 stays instead */
+    if (display == 0 && cids) {
+        pthread_mutex_lock(&g_l1m);
+        if (L1S.keep_cid && L1S.asserting && !L1S.blocked) {
+            L1S.last_no28_ms = l1_now_ms();
+            L1S.last_list_28 = 0;
+            L1S.kept++;
+            if (L1S.kept <= 20 || L1S.kept % 50 == 0)
+                LOGI(TAG, "HmiMain's list of %d not shown: the plugin's list with cid %d stays over L1 (%lu so far)", n,
+                     L1S.keep_cid, L1S.kept);
+            pthread_mutex_unlock(&g_l1m);
+            return 0;
+        }
+        pthread_mutex_unlock(&g_l1m);
+    }
     rc = L1S.real_show(cids, n, display);
     if (display == 0) {
         pthread_mutex_lock(&g_l1m);
@@ -1194,7 +1212,15 @@ void l1_handback(const char *why)
     pthread_mutex_lock(&g_l1m);
     L1S.want = 0;
     L1S.paused = 0;
+    L1S.keep_cid = 0;                /* HmiMain's lists are shown again */
     handback_locked(why);
+    pthread_mutex_unlock(&g_l1m);
+}
+
+void l1_keep_list(int cid)
+{
+    pthread_mutex_lock(&g_l1m);
+    L1S.keep_cid = cid;
     pthread_mutex_unlock(&g_l1m);
 }
 
@@ -1420,6 +1446,8 @@ void l1_test_reset(void)
     L1S.objs_fail = NULL;
     L1S.mode_on = L1S.want = L1S.asserting = L1S.unbound = L1S.blocked = L1S.paused = 0;
     L1S.last28_ms = L1S.last_no28_ms = 0;
+    L1S.keep_cid = 0;
+    L1S.kept = 0;
     L1S.last_list_28 = L1S.disable_pending = 0;
     memset(L1S.s, 0, sizeof L1S.s);
     L1S.nsurf = 0;

@@ -72,6 +72,7 @@
 #include "cpl_oem_icon.h"
 #include "iap2/iap2.h"
 #include "iap2/iap2_guidance.h"
+#include "net/cp_carstatus.h"
 #include "iap2/iap2_messages.h"
 #include "net/cp_net.h"
 #include "audio.h"
@@ -269,6 +270,7 @@ static void sink_file(const char *line)
             close(fd);
             return;
         }
+        cp_fw_limit(g_log, CPL_LOGDIR "/cicplay.log");
     }
     if (g_log_lost) {
         char t[80];
@@ -1402,6 +1404,16 @@ static int ring_shown(void)         /* g_np_lock */
 {
     return g_ring_ms && mono_ms() < g_ring_ms;
 }
+/* Plugin thread: the caller's name (or number) while it rings, for the list's top line; 1 if it rings. Never logged. */
+int cicplay_ring_name(char *out, int cap)
+{
+    int r;
+    pthread_mutex_lock(&g_np_lock);
+    r = ring_shown();
+    snprintf(out, cap > 0 ? (size_t)cap : 0, "%s", r ? g_ring_name : "");
+    pthread_mutex_unlock(&g_np_lock);
+    return r;
+}
 /* Plugin thread: 1 while an incoming call is offered in the wheel list. */
 int cicplay_ringing(void)
 {
@@ -1703,7 +1715,7 @@ int cicplay_queue(struct cpl_queue *q)
     int ok;
     pthread_mutex_lock(&g_np_lock);
     if (ring_shown()) {
-        q->index = -1;              /* the caller, Accept, Decline */
+        q->index = -1;              /* the caller (picked: nothing), Accept, Decline */
         q->count = 3;
         pthread_mutex_unlock(&g_np_lock);
         return 1;
@@ -2267,7 +2279,9 @@ static void input_send(const struct input_event *e)
     if (e->kind == CICPLAY_IN_LOCATION) {
         if (g_iap2 && g_location_wanted)
             send_location(&e->loc);
-    } else if (e->kind == CICPLAY_IN_QUEUE && e->b == 2) {     /* the incoming call's row picked: caller or Accept, Decline */
+    } else if (e->kind == CICPLAY_IN_QUEUE && e->b == 2 && e->a != 1 && e->a != 2) {   /* 2027.1.24: the caller's row (car test 24: it accepted) */
+        LOGI(TAG, "call: wheel list row %d picked while it rings: nothing done", e->a);
+    } else if (e->kind == CICPLAY_IN_QUEUE && e->b == 2) {     /* the incoming call's row: 1 Accept, 2 Decline */
         enum airplay_button b = e->a == 2 ? AIRPLAY_BUTTON_CALL_END : AIRPLAY_BUTTON_CALL_ACCEPT;
         int rc = g_airplay ? airplay_button(g_airplay, b, true) : -1;
         if (g_airplay)
@@ -3338,11 +3352,15 @@ int cicplay_input(int kind, int a, int b)
 /* Plugin thread (HMI). Queues an extended GPS fix (lat/lon + optional
  * altitude, speed, course, HDOP, UTC) and returns at once: 0 queued, -1
  * dropped (NULL, no session, or queue full). */
+/* Plugin thread (HMI): a value for the BMW Status page (enum cp_car_value). */
+void cicplay_car(int what, int v) { cp_carstatus_set((enum cp_car_value)what, v); }
+
 int cicplay_location(const struct cpl_location *loc)
 {
     int rc = -1;
     if (!loc)
         return -1;
+    cp_carstatus_location(loc->lat, loc->lon);
     pthread_mutex_lock(&g_inq_lock);
     if (g_inq_run && g_inq_head - g_inq_tail < INPUT_QUEUE) {
         struct input_event *e = &g_inq[g_inq_head % INPUT_QUEUE];

@@ -11,7 +11,7 @@
  * CPPlugin), sent to the phone as the accessory's firmware version, written to
  * the stick's VERSION by cpl/tools/build.py (the installer's first line). Set
  * it for every stick. */
-#define CPL_VERSION "2027.1.20"
+#define CPL_VERSION "2027.1.29"
 #define CPL_DIR                                                                \
   "/mnt/hbdebug/cpl" /* HDD: binaries + MFi identity (installer) */
 #define CPL_LOGS_ON CPL_DIR "/logs.on" /* exists = logging enabled */
@@ -309,6 +309,8 @@
  * cluster and the head-up display (ring addresses 0x0102, 0x0103) and gets from them, and how much goes where else, while
  * BMW's navigation guides. It only listens: nothing is sent or changed (plugin/cpl_hmi.cpp, "cluster recorder"). */
 #define CPL_CLUSTER_REC CPL_DIR "/clusterrec.on"
+#define CPL_CARDATA_ON CPL_DIR "/cardata.on" /* exists = the live data recorder runs quietly for the BMW Status page (this drive's peaks) */
+#define CPL_LOOKTEST_ON CPL_DIR "/looktest.on" /* exists = the recent calls list steps through the cluster list formats, "Look N" in its first row (to find BMW's phone look) */
 #define CPL_LIVE_DATA CPL_DIR "/livedata.on" /* exists = the live car data recorder (live_data.h): asks for values, logs a summary */
 
 /* Switch: with directions.on CarPlay's next turn is shown as a line of text in BMW's track-list window in the cluster
@@ -317,6 +319,23 @@
 #define CPL_DIRECTIONS_ON CPL_DIR "/directions.on"
 #define CPL_ARROWTEST_ON CPL_DIR "/arrowtest.on"
 #define CPL_UNITS_TXT CPL_DIR "/units.txt"
+
+/* Switch: with popups.on (CPLSET on the stick) the HMI menu layer (cid 256) stays, while CarPlay is shown, in the
+ * show list, above L1, instead of alpha 0 and the list {CPL_L1_CID_NONE}, so HmiMain's popups show over CarPlay; page
+ * 410 is put in TUI full screen meanwhile (cpl_hmi.cpp, fs_request). Read when CarPlay is shown. */
+#define CPL_POPUPS_ON CPL_DIR "/popups.on"
+
+/* Test switch: with keeppic.on, another audio source picked in the CIC (RADIO, ...) while CarPlay plays no longer ends
+ * CarPlay's display: the player goes on with its picture hidden while the CIC shows its own screens and shown again on
+ * the CarPlay page, over the other source's sound; the phone's media is paused. MEDIA on the CarPlay page asks for
+ * 0x80 again (CarPlay's sound back) and resumes the media. Read at each display start; the Settings page's
+ * "Radio with CarPlay" row writes or removes it (and it takes effect at once). */
+#define CPL_KEEPPIC_ON CPL_DIR "/keeppic.on"
+/* Test switch (2027.1.23): with callpop.on the wheel list is brought up without a turn of the wheel when the phone button
+ * is pressed or a call rings: on the cluster's own thread, BMW's window that a turn opens is shown again (its number learned
+ * from a turn, kept in popwin.txt), or a turn of one step and back is played to BMW's listeners (plugin/cpl_hmi.cpp "pop"). */
+#define CPL_CALLPOP_ON CPL_DIR "/callpop.on"
+#define CPL_POPWIN_TXT CPL_DIR "/popwin.txt"
 
 /* Native 1280x480 route, the only CarPlay video route: the phone is offered
  * 1280x480 (one 1280x480 view area, CPL_WIDE_MM_W x CPL_WIDE_MM_H or
@@ -424,6 +443,28 @@ struct cpl_location {
   unsigned char minute;
   unsigned char second;
 };
+/* BMW Status page (net/cp_carstatus.c, from SwissTemp/bmw-cic-mmi): the car's values from the plugin through
+ * cicplay_car() (optional export). v < 0: not known. */
+#define CPL_TANK_TXT CPL_DIR "/tank.txt" /* the tank's size in litres; none or 0: learned */
+#define CPL_TANK_SEEN_TXT CPL_DIR "/tank_seen.txt" /* what it has learned: the fullest the tank has been */
+enum cp_car_value {
+  CP_CAR_RANGE,         /* km */
+  CP_CAR_MILEAGE,       /* km */
+  CP_CAR_FUEL,          /* litres (not read on this car's HmiMain) */
+  CP_CAR_TRUNK,         /* enum cp_car_lid (not read on this car's HmiMain) */
+  CP_CAR_TOP,           /* enum cp_car_lid (not read on this car's HmiMain) */
+  CP_CAR_HAS_TOP,       /* 1 coded as a convertible, 0 not */
+  CP_CAR_TOP_SPEED,     /* this drive, km/h (cardata.on: the car's 0x621) */
+  CP_CAR_G_BRAKE,       /* this drive's hardest braking, 1/100 g (0x622) */
+  CP_CAR_G_ACCEL,       /* this drive's hardest acceleration, 1/100 g (0x622) */
+  CP_CAR_G_CORNER,      /* this drive's hardest cornering, 1/100 g (0x623) */
+  CP_CAR_LANG,          /* the page's language, 0 English */
+  CP_CAR_UNIT_FUEL,     /* as set in the car: 2 UK gallons, 3 US gallons, else litres */
+  CP_CAR_UNIT_DISTANCE, /* 2 miles, else km */
+  CP_CAR_VALUES
+};
+enum cp_car_lid { CP_CAR_CLOSED, CP_CAR_OPEN };
+
 /* The phone's playback queue, cicplay_queue(): the track that plays is entry index of 0..count - 1. */
 struct cpl_queue {
     int index, count;

@@ -59,6 +59,7 @@ int write(int, const void*, unsigned int);
 int close(int);
 int read(int, void*, unsigned int);
 int fsync(int);
+long lseek(int, long, int);
 int unlink(const char*);
 int rename(const char*, const char*);
 int mkdir(const char*, int);
@@ -131,7 +132,7 @@ enum {
     CP_EVENT_VISIBLE = 11, CP_PARAM_VISIBLE = 23,
     TUI_EVENT_VIDEOCHANNEL = 6,
     EVENT_OPEN_CP = 402, EVENT_MAIN = 406,
-    DATA_LOCATION = 430
+    DATA_LOCATION = 430, DATA_MILEAGE = 432, DATA_RANGE = 433, DATA_UNITS = 434   /* 432-434: BMW Status page */
 };
 
 #ifdef CPL_HMI_HOST_TEST
@@ -171,9 +172,13 @@ static int sh_touch(const char* p, int sync) {
 #else
 static volatile int sh_logs = 0;
 #endif
+#include "log_turn.h"
 static int sh_clog(const char* s) {
     if (!sh_logs) return 1;
     int f = open(CPL_LOGDIR "/plugin.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (f >= 0 && lseek(f, 0, 2 /* SEEK_END */) > CPL_LOG_MAX && cpl_log_aside(CPL_LOGDIR "/plugin.log")) {
+        close(f); f = open(CPL_LOGDIR "/plugin.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    }
     if (f < 0) return 1;
     char t[24]; unsigned k = sh_put_int(t, 0, (int)sh_mono_ms()); t[k++] = ' '; write(f, t, k);
     unsigned n = 0; while (s[n]) ++n;
@@ -223,8 +228,16 @@ typedef void (*WStringFn)(void*);
 typedef const unsigned short* (*WStringCStr)(const void*);
 static struct { ActivateDataUpdate activate; ReadWString read; WStringFn ctor, dtor; WStringCStr c_str; int ok; } g_vd;
 
+typedef void (*CarFn)(int, int);
+static CarFn sh_car = 0;                /* libcicplay's cicplay_car (optional export): values for the BMW Status page */
+static int sh_car_models = 0;           /* 1 handlers added */
 static void sh_location_activate(void* app) {
     if (g_vd.ok && app) g_vd.activate(static_cast<bmw::PluginApp*>(app), DATA_LOCATION, true);
+    if (sh_car && sh_car_models && app) {
+        g_vd.activate(static_cast<bmw::PluginApp*>(app), DATA_MILEAGE, true);
+        g_vd.activate(static_cast<bmw::PluginApp*>(app), DATA_RANGE, true);
+        g_vd.activate(static_cast<bmw::PluginApp*>(app), DATA_UNITS, true);
+    }
 }
 
 /* ---------------- libcicplay HMI runtime binding ---------------- */
@@ -273,7 +286,7 @@ static int load_hmi(void* app) {
             else {
                 HmiBindFn bind = (HmiBindFn)dlsym(h, "cicplay_hmi_bind");
                 const cpl_hmi_ops* ops = bind ? bind(&host) : 0;
-                if (ops && ops->version == CPL_HMI_API_VERSION) { sh_hmi = ops; ok = 1; }
+                if (ops && ops->version == CPL_HMI_API_VERSION) { sh_car = (CarFn)dlsym(h, "cicplay_car"); sh_hmi = ops; ok = 1; }
                 else { sh_clog("install: libcicplay's cicplay_hmi_bind missing or another API version"); sh_ui(app, MODEL_STATUS, CPL_MSG_LIB_INCOMPATIBLE); }
             }
         }
@@ -734,6 +747,48 @@ static bool onLocation(void*, const bmw::Parcel& parcel) {
     return true;
 }
 
+/* ---- BMW Status page (after SwissTemp/bmw-cic-mmi d8fb89d, 7746c4c): mileage, range and the car's units ---- */
+typedef bool (*ReadU32)(const bmw::Parcel*, unsigned*);
+static ReadU32 sh_read_u32 = 0;
+/* An update as text (readWString), narrowed to char: 1, or 0 if it could not be read. */
+static int sh_parcel_text(const bmw::Parcel& parcel, char* text, unsigned cap) {
+    unsigned ws[4] = {0, 0, 0, 0};
+    unsigned n = 0;
+    g_vd.ctor(ws);
+    const unsigned short* w = g_vd.read(&parcel, ws) ? g_vd.c_str(ws) : 0;
+    for (; w && w[n] && n + 1 < cap; ++n) text[n] = (char)w[n];
+    text[n] = 0;
+    g_vd.dtor(ws);
+    return w != 0;
+}
+/* Both are one unsigned number; HmiMain hands on what the car sends, always in km. */
+static bool car_number(const bmw::Parcel& parcel, int what, const char* name, int* last) {
+    unsigned v = 0;
+    if (!sh_read_u32 || !sh_read_u32(&parcel, &v) || (int)v == *last) return true;
+    *last = (int)v;
+    if (name) sh_clog_val(name, (int)v);
+    if (sh_car) sh_car(what, (int)v);
+    return true;
+}
+static bool onMileage(void*, const bmw::Parcel& parcel) { static int last = -1; return car_number(parcel, CP_CAR_MILEAGE, 0, &last); }
+static bool onRange(void*, const bmw::Parcel& parcel) { static int last = -1; return car_number(parcel, CP_CAR_RANGE, "vehicle.tankrange", &last); }
+/* Text, seven numbers: date, time, fuel, air pressure, temperature, consumption, distance. */
+static bool onUnits(void*, const bmw::Parcel& parcel) {
+    char t[64]; int v[7], n = 0, any = 0;
+    if (!g_vd.ok || !sh_parcel_text(parcel, t, sizeof t)) return true;
+    v[0] = 0;
+    for (const char* p = t; ; ++p) {
+        if (*p >= '0' && *p <= '9' && n < 7 && v[n] < 1000) { v[n] = v[n] * 10 + (*p - '0'); any = 1; }
+        else if (any && (!*p || (*p == ',' && n < 6))) { ++n; any = 0; if (!*p) break; v[n] = 0; }
+        else return true;
+    }
+    if (n != 7) return true;
+    sh_clog_val("mmi.units: fuel (2 UK, 3 US gallons, else litres)", v[2]);
+    sh_clog_val("mmi.units: distance (2 miles, else km)", v[6]);
+    if (sh_car) { sh_car(CP_CAR_UNIT_FUEL, v[2]); sh_car(CP_CAR_UNIT_DISTANCE, v[6]); }
+    return true;
+}
+
 static void key_handlers(bmw::PluginApp* app) {
     typedef void (*AddMap)(bmw::PluginApp*, unsigned, const KeyHandler&);
     typedef void (*AddMapSub)(bmw::PluginApp*, unsigned, unsigned, const KeyHandler&);
@@ -802,7 +857,18 @@ static void location_init(bmw::PluginApp* app) {
         addh(app, DATA_LOCATION, h);
         g_vd.ok = 1;
     }
+    if (self) sh_read_u32 = (ReadU32)dlsym(self, "_ZNK3bmw6Parcel10readUInt32ERj");
+    if (addh && g_vd.ok && sh_read_u32) {
+        Handler h; h.object = app; h.stub = &onMileage;
+        addh(app, DATA_MILEAGE, h);
+        h.stub = &onRange;
+        addh(app, DATA_RANGE, h);
+        h.stub = &onUnits;
+        addh(app, DATA_UNITS, h);
+        sh_car_models = 1;
+    }
     sh_clog_val("GPS data update", g_vd.ok);
+    sh_clog_val("BMW Status: mileage, range, units", sh_car_models);
 }
 
 /* ---------------- early-boot nosvs.on + auto-open thread ---------------- */
