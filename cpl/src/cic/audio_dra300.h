@@ -71,6 +71,7 @@ void dra_out_restart(struct dra_out *d, const char *why);
 void dra_out_boost(int db);
 /* 1 while a prompt plays over the music (0x58 granted): the boost is off, so the CIC turns the music down to the level
  * it would have without one. */
+void dra_out_target(int ms);   /* the FIFO level to hold from now on, 40..1000 ms (any thread) */
 void dra_out_prompt(int on);
 
 /* Session start (CPPlugin, before auxsrc and cicaalive): opens decoder 3 and closes it again, nothing

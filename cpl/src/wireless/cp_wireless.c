@@ -148,18 +148,20 @@ static uint64_t mono_ms(void)
     return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
 }
 
-static void rng_fill(struct cp_wireless *w, uint8_t *out, size_t len)
+/* Fill out[] with cryptographically secure random bytes from the seeded
+ * CTR_DRBG. Returns 0 on success. If the DRBG is not ready or fails, returns -1
+ * and fills nothing: key material (WPA2 passphrase, GTK, nonces) is NEVER
+ * derived from a predictable source such as uptime. Every caller must fail
+ * closed on -1 rather than start the AP with guessable keys. (upstream #84) */
+static int rng_fill(struct cp_wireless *w, uint8_t *out, size_t len)
 {
     if (w->rng_ready && mbedtls_ctr_drbg_random(&w->drbg, out, len) == 0)
-        return;
-    uint64_t t = mono_ms();
-    for (size_t i = 0; i < len; i++) {
-        t = t * 6364136223846793005ull + 1442695040888963407ull;
-        out[i] = (uint8_t)(t >> 32);
-    }
+        return 0;
+    cp_log(CP_LOG_ERROR, TAG, "secure RNG unavailable: refusing to generate key material");
+    return -1;
 }
 
-static void load_or_make_psk(struct cp_wireless *w, const char *state_dir)
+static int load_or_make_psk(struct cp_wireless *w, const char *state_dir)
 {
     static const char alnum[] = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
     char path[300];
@@ -174,14 +176,17 @@ static void load_or_make_psk(struct cp_wireless *w, const char *state_dir)
                     memcpy(w->passphrase, line, n);
                     w->passphrase[n] = '\0';
                     fclose(f);
-                    return;
+                    return 0;
                 }
             }
             fclose(f);
         }
     }
     uint8_t rnd[16];
-    rng_fill(w, rnd, sizeof(rnd));
+    if (rng_fill(w, rnd, sizeof(rnd)) != 0) {
+        w->passphrase[0] = '\0';
+        return -1; /* fail closed: no secure RNG means no passphrase, so the AP will not start */
+    }
     for (int i = 0; i < 16; i++)
         w->passphrase[i] = alnum[rnd[i] % (sizeof(alnum) - 1u)];
     w->passphrase[16] = '\0';
@@ -193,6 +198,7 @@ static void load_or_make_psk(struct cp_wireless *w, const char *state_dir)
             fclose(f);
         }
     }
+    return 0;
 }
 
 /* ---- ap_mlme callbacks ---- */
@@ -352,7 +358,10 @@ static int cb_beacon_changed(void *user)
 
 static void cb_rand(void *user, uint8_t *out, size_t len)
 {
-    rng_fill((struct cp_wireless *)user, out, len);
+    /* The callback cannot report a failure: never leave the buffer uninitialised, zero it. Not reached once the AP is
+     * up, since a failed RNG at the start stops the AP from starting. */
+    if (rng_fill((struct cp_wireless *)user, out, len) != 0)
+        memset(out, 0, len);
 }
 
 static void cb_sta_authorized(void *user, const uint8_t sta_mac[6])
@@ -605,11 +614,23 @@ struct cp_wireless *cp_wireless_start(struct rtl_usb *wlan_usb, struct bt_hci_us
 
     mbedtls_entropy_init(&w->entropy);
     mbedtls_ctr_drbg_init(&w->drbg);
-    if (mbedtls_ctr_drbg_seed(&w->drbg, mbedtls_entropy_func, &w->entropy,
-                              (const unsigned char *)"bmw-cic-wifi", 12) == 0)
-        w->rng_ready = 1;
+    /* Entropy on the CIC comes from timer jitter and can be briefly unavailable: a few tries, never a weak source. */
+    for (int attempt = 0; attempt < 5 && !w->rng_ready; attempt++) {
+        if (mbedtls_ctr_drbg_seed(&w->drbg, mbedtls_entropy_func, &w->entropy,
+                                  (const unsigned char *)"bmw-cic-wifi", 12) == 0) {
+            w->rng_ready = 1;
+            break;
+        }
+        struct timespec ts = {0, 200000000}; /* 0.2 s */
+        nanosleep(&ts, NULL);
+    }
+    if (!w->rng_ready)
+        LOGE(TAG, "secure RNG could not be seeded");
 
-    load_or_make_psk(w, cfg->state_dir);
+    if (load_or_make_psk(w, cfg->state_dir) != 0) {
+        g_failed = "Wi-Fi password (no secure random numbers)";
+        goto fail;
+    }
 
     /* 1. Initialize RTL8821CU WLAN hardware & firmware. */
     if (rtl8821c_init_dir(&w->rtl, wlan_usb, cfg->fw_dir ? cfg->fw_dir : "/mnt/hbdebug/cpl/fw") !=
@@ -636,7 +657,8 @@ struct cp_wireless *cp_wireless_start(struct rtl_usb *wlan_usb, struct bt_hci_us
     snprintf(mcfg.ssid, sizeof(mcfg.ssid), "%s", w->ssid);
     if (ap_wpa2_pbkdf2_pmk(w->passphrase, w->ssid, mcfg.pmk) != 0)
         goto fail;
-    rng_fill(w, mcfg.gtk, sizeof(mcfg.gtk));
+    if (rng_fill(w, mcfg.gtk, sizeof(mcfg.gtk)) != 0)
+        goto fail;
     mcfg.channel = w->channel;
     mcfg.bw_mhz = w->bw_mhz;
     mcfg.sta_idle_timeout_ms = 15000;

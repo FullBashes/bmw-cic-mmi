@@ -98,7 +98,7 @@ If `CHmiApplicationManager` cannot be resolved at runtime, `menu` and any `cic_h
 
 ## Dark mode
 
-**Apple CarPlay > Day/Night** (the button shows the choice) sets when CarPlay is dark. A choice applies at once; only in a session that began with "Never" it applies from the next Connect. It is kept in `/mnt/hbdebug/cpl/dark.txt`, which the installer never touches.
+**Apple CarPlay > Day/Night** (the button shows the choice) sets when CarPlay is dark. A choice applies at once; only in a session that began with "Never" CarPlay reconnects by itself for it. It is kept in `/mnt/hbdebug/cpl/dark.txt`, which the installer never touches.
 
 **Apple CarPlay > Phones** lists the phones paired for wireless CarPlay, in the order they are called: the main phone (if one is chosen), then the one used last, then the rest. Press a phone to connect it now, make it the main phone or remove it; "Add a phone" calls nobody until a new one has paired. A phone that is removed must also forget the car before it can pair again. The list is `/mnt/hbdebug/cpl/state/bt_bonds.txt`. By cable the phone that is plugged in is used.
 
@@ -149,6 +149,19 @@ What the apps give (iPhone 16 Pro Max, iOS 27.2.1, December 2026):
   Nothing upcoming is known for these apps. Titles are not logged (`plugin.log`: `recent list: ...`).
 - A queue may also come as ids without titles. The titles could only be had by reading all of the phone's music library,
   which is not done: the tracks that have played have their titles, the others their number.
+
+## Settings and Cluster pages
+
+Every setting works at once. Max FPS, screen mirroring and the steering wheel's side are only told to the phone when it
+connects, so CarPlay reconnects by itself about 4 seconds after such a change (not during a call).
+
+The settings stay as they are after a restart and after an update from a stick: the installer sets them from `CPLSET/`
+only in a car that has none yet. To set them all from the stick again, put an empty file `settings-from-stick.on` into
+`CPLSET/`.
+
+When a message of the CIC's (Check Control, "Select gear") takes the screen from CarPlay, CarPlay comes back once the
+message is gone. This reads HmiMain's window list, whose place is known only in `B1107-501-1123S`; other builds behave as
+before.
 
 ## Turn arrows in the instrument cluster
 

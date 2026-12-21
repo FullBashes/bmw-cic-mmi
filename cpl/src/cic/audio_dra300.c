@@ -93,6 +93,8 @@ static volatile int g_boost_prompt;    /* dra_out_prompt */
 
 void dra_out_boost(int db) { g_boost_db = db == 3 || db == 6 || db == 9 ? db : 0; }
 void dra_out_prompt(int on) { g_boost_prompt = on != 0; }
+static volatile int g_target_ms;       /* dra_out_target: the buffer wanted from now on, 0 as at the start */
+void dra_out_target(int ms) { g_target_ms = ms >= 40 && ms <= 1000 ? ms : 0; }
 
 int dra_out_state(void)
 {
@@ -408,7 +410,15 @@ static void media_resample(struct dra_out *d, int16_t *out)
 static uint32_t media_take(struct dra_out *d, int16_t *out, uint64_t now)
 {
     uint32_t level = d->f_w - d->f_r, i;
+    int want_ms = g_target_ms;
     memset(out, 0, sizeof(int16_t) * 2 * DRA_PACK_FRAMES);
+    if (want_ms && ms_frames(want_ms) != d->target) {   /* the Settings page, while it plays: one short gap */
+        LOGI(TAG, "buffer target %lu -> %d ms", frames_ms(d->target), want_ms);
+        d->target = ms_frames(want_ms);
+        d->primed = 0;                 /* larger: silence until it is full; smaller: the oldest goes at the start below */
+        d->reprime_from_underrun = 0;
+        d->trim_settle_at = 0;
+    }
     if (!d->primed) {
         /* the writer looks once per burst, so the level is between the target and a burst more when it starts;
          * after the first burst it swings from there a burst down: on average at the target */
@@ -971,6 +981,7 @@ struct dra_out *dra_out_start(const struct dra_out_cfg *cfg)
     d->cfg = *cfg;
     d->be = g_dra_be;
     d->target = ms_frames(cfg->target_ms);
+    g_target_ms = 0;
     d->over = ms_frames(cfg->over_ms);
     d->band = ms_frames(BAND_MS);
     /* dra300_pcm: a 2 KB buffer holds one pack (push); a pull buffer goes at pull_packs packs */

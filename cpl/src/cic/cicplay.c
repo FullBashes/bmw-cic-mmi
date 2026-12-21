@@ -418,15 +418,31 @@ int cicplay_media_boost_file(void)
             v = 0;
     return v;
 }
-/* Worker: the boost follows the file (the Settings page writes it), read every 2 s; logged when it changes. */
+/* Worker: what the Settings and Cluster pages write is used at once: the boost, the audio buffer, the recent calls and
+ * their missed mark are read every 0.5 s; logged when they change. */
+static void calls_settings_tick(void);
 static void media_boost_tick(void)
 {
     static long long at;
     static int was = -1;
     long long now = mono_ms();
-    if (at && now - at < 2000)
+    if (at && now - at < 500)
         return;
     at = now;
+    {
+        static int ms_was;
+        int ms = CPL_DRA300_MS, v;
+        FILE *f = fopen(CPL_DRA300_MS_TXT, "r");
+        if (f) {
+            if (fscanf(f, "%d", &v) == 1 && v >= 40 && v <= 1000)
+                ms = v;
+            fclose(f);
+        }
+        if (ms != ms_was)
+            dra_out_target(ms);
+        ms_was = ms;
+    }
+    calls_settings_tick();
     int v = cicplay_media_boost_file();
     dra_out_boost(v);
     if (v != was)
@@ -1423,17 +1439,27 @@ int cicplay_ringing(void)
     pthread_mutex_unlock(&g_np_lock);
     return r;
 }
+static volatile int g_calls_wanted; /* calls-list.on is there, as last read */
 static int calls_shown(void)        /* g_np_lock */
 {
     return g_rc_n > 0 && g_calls_ms && mono_ms() < g_calls_ms;
 }
 /* Plugin thread: 1 the wheel list shows the recent calls for a while (again: longer), 0 the songs again, -1 only asks.
  * Returns how many. */
+/* 1: the session that runs is over Wi-Fi. */
+int cicplay_is_wireless(void)
+{
+    int w;
+    pthread_mutex_lock(&g_lock);
+    w = g_wireless_mode;
+    pthread_mutex_unlock(&g_lock);
+    return w;
+}
 int cicplay_calls(int on)
 {
     int n;
     pthread_mutex_lock(&g_np_lock);
-    n = iap2_recents == 2 ? g_rc_n : 0;
+    n = iap2_recents == 2 && g_calls_wanted ? g_rc_n : 0;
     if (on >= 0)
         g_calls_ms = on && n ? mono_ms() + RC_CALLS_MS : 0;
     pthread_mutex_unlock(&g_np_lock);
@@ -1744,6 +1770,23 @@ static int calls_mark_read(void)
         b[0] = '0';
     close(f);
     return b[0] == '1' ? 1 : b[0] == '2' ? 2 : 0;
+}
+static void calls_settings_tick(void)
+{
+    int on = access(CPL_CALLS_LIST_ON, F_OK) == 0, mark = calls_mark_read();
+    if (on != g_calls_wanted) {
+        g_calls_wanted = on;
+        LOGI(TAG, "recent calls: switched %s", on ? "on" : "off");
+        if (!on) {
+            pthread_mutex_lock(&g_np_lock);
+            g_calls_ms = 0;            /* the wheel shows the songs again */
+            pthread_mutex_unlock(&g_np_lock);
+        }
+    }
+    if (mark != g_calls_mark) {
+        g_calls_mark = mark;
+        LOGI(TAG, "recent calls: missed mark %d", mark);
+    }
 }
 int cicplay_queue_title(int i, char *title, unsigned cap)
 {
@@ -2742,15 +2785,16 @@ static void *worker(void *arg)
             strncat(serial, p, 1);
 
     if (iap2_recents >= 0)         /* -1: a phone refused it since the CIC started */
-        iap2_recents = access(CPL_CALLS_LIST_ON, F_OK) == 0 ? 1 : 0;
-        g_calls_mark = calls_mark_read();
+        iap2_recents = 1;          /* always asked for, so the Cluster page can switch the list at any time */
+    g_calls_wanted = access(CPL_CALLS_LIST_ON, F_OK) == 0;
+    g_calls_mark = calls_mark_read();
         g_nav_probe = 0;               /* release: the bmw-nav probe (EXPERIMENTAL, untested) stays off */
     pthread_mutex_lock(&g_np_lock);
     g_rc_n = 0;
     g_calls_ms = 0;
     g_ring_ms = 0;
     pthread_mutex_unlock(&g_np_lock);
-    LOGI(TAG, "recent calls: %s", iap2_recents > 0 ? "offered (calls-list.on)" : iap2_recents ? "refused before" : "not offered");
+    LOGI(TAG, "recent calls: %s", iap2_recents > 0 ? g_calls_wanted ? "offered, shown" : "offered, not shown" : "refused before");
     iap2_queue_probe = access(CPL_QUEUE_ON, F_OK) == 0 ? on_queue : NULL;
     if (iap2_queue_jump >= 0)      /* -1: a phone refused it since the CIC started */
         iap2_queue_jump = iap2_queue_probe ? 1 : 0;

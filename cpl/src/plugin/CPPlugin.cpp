@@ -59,6 +59,7 @@ int write(int, const void*, unsigned int);
 int close(int);
 int read(int, void*, unsigned int);
 int fsync(int);
+void sync(void);
 long lseek(int, long, int);
 int unlink(const char*);
 int rename(const char*, const char*);
@@ -527,7 +528,7 @@ static void sh_arrows_button(void* app) {
     sh_ui(app, MODEL_ARROWS_BUTTON, sh_file_exists(CPL_ARROWS_HIDDEN) ? CPL_MSG_ARROWS_OFF : CPL_MSG_ARROWS_ON);
 }
 static bool onArrows(void* obj, const bmw::Parcel&) {
-    if (sh_file_exists(CPL_ARROWS_HIDDEN)) { unlink(CPL_ARROWS_HIDDEN); sh_clog("cluster arrows: switched on (CarPlay page)"); }
+    if (sh_file_exists(CPL_ARROWS_HIDDEN)) { unlink(CPL_ARROWS_HIDDEN); sync(); sh_clog("cluster arrows: switched on (CarPlay page)"); }
     else { sh_touch(CPL_ARROWS_HIDDEN, 1); sh_clog("cluster arrows: switched off (CarPlay page)"); }
     sh_arrows_button(obj);
     sh_ui(obj, MODEL_C_NOTE, CPL_MSG_C_NOTE);
@@ -554,7 +555,9 @@ static int sh_write_int(const char* path, int v) {
 }
 static int sh_flag_set(const char* path, int on) {
     if (on) return sh_touch(path, 1) != 0;
-    return unlink(path) == 0 || !sh_file_exists(path);
+    int ok = unlink(path) == 0 || !sh_file_exists(path);
+    sync();                                                /* off stays off, whatever happens to the power */
+    return ok;
 }
 static const int kSetFps[] = {10, 15, 20, 25, 30, 45, 60};
 static const int kSetAudio[] = {200, 300, 400, 500, 700, 1000};
@@ -706,7 +709,7 @@ static bool onAuto(void* obj, const bmw::Parcel&) {
     if (sh_hmi) { sh_hmi->on_auto(obj); sh_settings_show(obj); return true; }
     int is_off = sh_file_exists(CPL_AUTO_OFF) || sh_file_exists(CPL_AUTO_MARK);
     if (is_off) {
-        unlink(CPL_AUTO_MARK); unlink(CPL_AUTO_OFF);
+        unlink(CPL_AUTO_MARK); unlink(CPL_AUTO_OFF); sync();
         sh_ao_lib_failed = 0; sh_ao_state_pre = 0;
         sh_clog("Auto-open on");
     } else {
@@ -720,7 +723,7 @@ static bool onAuto(void* obj, const bmw::Parcel&) {
 }
 static bool onLogs(void* obj, const bmw::Parcel&) {
     if (sh_logs) {
-        unlink(CPL_LOGS_ON); sh_logs = 0;
+        unlink(CPL_LOGS_ON); sync(); sh_logs = 0;
         sh_ui(obj, MODEL_STATUS, CPL_MSG_LOGS_OFF);
     } else {
         mkdir(CPL_LOGDIR, 0755);

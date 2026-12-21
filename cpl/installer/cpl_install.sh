@@ -22,6 +22,10 @@ CPL_SET_ONLY="logs.on name.txt drive.txt buttons.txt"
 # popups.on: the CIC's popups over a full-screen CarPlay (README, "CIC messages over CarPlay").
 CPL_SWITCHES="dra300.push dra300_ms.txt dra300_packs.txt dbglvl.txt delack.on ackevery.txt txsync.on txbatch.on dspflags.txt early.on dump.on procs.on nosvs.on aecrec.all popups.on"
 [ -f "$USB/CPLSET/switches.list" ] && CPL_SWITCHES="$CPL_SWITCHES $(cat "$USB/CPLSET/switches.list")"
+# What the Settings and Cluster pages change is the owner's: a stick sets it only in a car that has none of it yet (no
+# maxfps.txt: every stick brings one and the page never removes it, so it goes in last). A stick with
+# CPLSET/settings-from-stick.on sets it all anew. (Car test 33: each start with the stick in undid the choices.)
+CPL_OWNER="logs.on drive.txt autostart.off mirror.on dra300_ms.txt arrows-street.on lanes.on calls-list.on calls-mark.txt media_gain_db.txt bmw-nav.on song-list.on maxfps.txt"
 # One-shot switches: installed from the stick, then renamed <name>.used on it so re-inserting the stick to collect
 # logs neither re-arms it nor removes an unused switch; a stick with neither removes the CIC's copy. aecrec.on records
 # the next call (both voices). clusterdraw.on draws one test arrow in the instrument cluster (CLUSTER_NOTES.md).
@@ -33,8 +37,19 @@ cpl_here() {
     [ -f "$USB/CPL/install.sh" ]
 }
 
+# One of the owner's, with the owner's choices in the car.
+cpl_kept() {
+    [ "$KEEP" = 1 ] || return 1
+    case " $CPL_OWNER " in *" $1 "*) return 0 ;; esac
+    return 1
+}
+
 cpl_switches() {
+    KEEP=0
+    [ -f "$CDIR/maxfps.txt" ] && [ ! -f "$USB/CPLSET/settings-from-stick.on" ] && KEEP=1
+    [ "$KEEP" = 1 ] && echo "SETTINGS_KEPT (as chosen in the car)"
     for N in $CPL_SET_ONLY; do
+        cpl_kept "$N" && continue
         [ -f "$USB/CPLSET/$N" ] || continue
         inst "$USB/CPLSET/$N" "$CDIR/$N" 644 && echo "SWITCH_SET $N"
     done
@@ -61,6 +76,8 @@ cpl_switches() {
             ;;
         esac
         case " $CPL_ONCE " in *" $N "*) continue ;; esac
+        cpl_kept "$N" && continue
+        [ "$N" = maxfps.txt ] && continue
         if [ -f "$USB/CPLSET/$N" ]; then
             inst "$USB/CPLSET/$N" "$CDIR/$N" 644 || echo "SWITCH_FAILED $N"
             echo "SWITCH_SET $N"
@@ -68,6 +85,9 @@ cpl_switches() {
             rm -f "$CDIR/$N" && echo "SWITCH_REMOVED $N (not on stick)"
         fi
     done
+    if [ "$KEEP" = 0 ] && [ -f "$USB/CPLSET/maxfps.txt" ]; then
+        inst "$USB/CPLSET/maxfps.txt" "$CDIR/maxfps.txt" 644 && echo "SWITCH_SET maxfps.txt"
+    fi
 }
 
 # CarPlay's DSP pieces, in $CDIR. The blob first: dspload patch puts $CDIR/h264blob.bin into the image, so a
@@ -186,6 +206,16 @@ cpl_install() {
     prog "70 ICONS AND SETTINGS"
     cpl_icons
     cpl_switches
+    # Optional own Wi-Fi password (upstream #84): CPLSET/wifi_psk.txt on the stick goes to the state folder, where the
+    # plugin reads it (8 characters at least, else it makes one). Without it the plugin's own password is kept.
+    if [ -f "$USB/CPLSET/wifi_psk.txt" ]; then
+        [ -d "$CDIR/state" ] || mkdir "$CDIR/state" || {
+            echo "CPL_NO_HDD_DIR $CDIR/state"
+            return 1
+        }
+        inst "$USB/CPLSET/wifi_psk.txt" "$CDIR/state/wifi_psk.txt" 600 || return 1
+        echo "WIFI_PSK_SET (user-provided)"
+    fi
     prog "80 INSTALLING THE MENU PLUGIN"
     # The plugin by way of /tmp (RAM): the old one is only touched when the new one is complete in the car. Plain files:
     # the CIC's /tmp has no directories ("mkdir: Function not implemented").

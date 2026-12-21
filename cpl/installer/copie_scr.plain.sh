@@ -90,7 +90,8 @@ if [ "$CHANGED" = 1 ]; then
     flush
     "$V" sysreboot
 else
-    echo "UP_TO_DATE_NO_REBOOT"
+    # upstream #114: say it when the install stopped on an error, not "up to date"
+    if [ "$CPL_FAILED" = 1 ]; then echo "STOPPED_ON_AN_ERROR"; else echo "UP_TO_DATE_NO_REBOOT"; fi
     if [ "$CPL_FAILED" = 1 ]; then prog "ERR FAILED - SEE CPLINSTALL.TXT"; else prog "100 UP TO DATE - REMOVE THE STICK"; fi
 fi
 flush

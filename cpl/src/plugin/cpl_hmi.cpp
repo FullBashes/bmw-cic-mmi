@@ -133,6 +133,7 @@ int cicplay_title(char* out, int size);
 int cicplay_direction2(char* road, int size, int* turn, int* exit_no, unsigned* distance_m, char* dist, int dist_size);
 int cicplay_lanes(struct cpl_lane* out, int max);
 int cicplay_calls(int on);
+int cicplay_is_wireless(void);
 int cicplay_ringing(void);
 int cicplay_ring_name(char*, int);
 int cicplay_call_state(void);
@@ -510,6 +511,8 @@ static int cam_page_event(int shown, int is_vis);
  * radio 0.3 s after CarPlay's page came back, and the picture stayed over BMW's screen. Now it is kept and done once
  * the 2 s are over, if the page is still not ours (hide_pending_tick). */
 static long g_hide_pend_ms = 0;
+static void msg_left();                    /* a BMW message may have taken the screen: watched (msg_tick) */
+static int g_msg_page = 0;                 /* page 410 visible, as last told */
 static void focus_event(int gained, int has_val) {
     if (g_logs && has_val) clog_val("focus event, gained", gained);
     if (cam_page_event(gained, 0)) return;
@@ -521,7 +524,7 @@ static void focus_event(int gained, int has_val) {
     if (has_val && (g_live_disp ? gained != 0 : gained == 0)) return;
     /* MENU / leaving our page while CarPlay is shown -> back to the car UI (session keeps running). */
     if (g_live_disp) {
-        if ((unsigned long)(mono_ms() - g_live_disp_ms) > 2000UL) { g_live_user = 0; g_focus_left = 1; g_hide_pend_ms = 0; clog("focus lost -> leave CarPlay display"); }
+        if ((unsigned long)(mono_ms() - g_live_disp_ms) > 2000UL) { msg_left(); g_live_user = 0; g_focus_left = 1; g_hide_pend_ms = 0; clog("focus lost -> leave CarPlay display"); }
         else { g_hide_pend_ms = mono_ms() | 1; clog("focus lost right after the display came on: done in 2 s if it stays"); }
         return;
     }
@@ -550,11 +553,12 @@ static void nav_note_cp_app();
 static void visible_event(int vis) {
     if (g_logs) clog_val("page 410 visible (-1 not known)", vis);
     if (vis < 0) return;
+    g_msg_page = vis != 0;
     if (vis) nav_note_cp_app();
     if (!vis) { tilt_release("page hidden"); tui_keys_release("page hidden"); }
     if (cam_page_event(vis, 1)) return;
     if (g_live_disp) {
-        if (!vis && (unsigned long)(mono_ms() - g_live_disp_ms) > 2000UL) { g_live_user = 0; g_focus_left = 1; g_hide_pend_ms = 0; clog("page 410 hidden -> leave CarPlay display"); }
+        if (!vis && (unsigned long)(mono_ms() - g_live_disp_ms) > 2000UL) { msg_left(); g_live_user = 0; g_focus_left = 1; g_hide_pend_ms = 0; clog("page 410 hidden -> leave CarPlay display"); }
         else if (!vis) { g_hide_pend_ms = mono_ms() | 1; clog("page 410 hidden right after the display came on: done in 2 s if it stays"); }
         else g_hide_pend_ms = 0;
         return;
@@ -568,6 +572,7 @@ static void hide_pending_tick() {
     if (!g_live_disp) { g_hide_pend_ms = 0; return; }
     if ((unsigned long)(mono_ms() - g_live_disp_ms) <= 2000UL) return;
     g_hide_pend_ms = 0;
+    msg_left();
     g_live_user = 0; g_focus_left = 1; clog("page 410 still not ours 2 s after the display came on -> leave CarPlay display");
 }
 /* ======================= native HMI services ======================= */
@@ -625,6 +630,8 @@ static void live_tick(long);
 static void dark_tick(long);
 static void ki_tick(long);
 static void hud_tick(long);
+static void msg_tick(long);
+static int msg_busy();
 static int hud_needs_tick();
 static void* volatile g_nav_obj = 0;               /* HmiMain's CPxyNavigation, from gps_hook */
 static int auto_is_shutdown();
@@ -2920,9 +2927,11 @@ static void auto_tick(void* app) {
     live_tick(mono_ms());
     TW("dir_tick");
     dir_tick(mono_ms());
+    TW("msg_tick");
+    msg_tick(mono_ms());
     int voice = !abort && (voice_needs_tick() || prompt_needs_tick() || hud_needs_tick());
     pthread_mutex_lock(g_auto_mtx);
-    g_auto_need_tick = !g_auto_abort && (g_auto_player.active() || voice || g_v.begin_wait || g_rgb_pending || cluster_draw_busy() || g_cr_state == 1);
+    g_auto_need_tick = !g_auto_abort && (g_auto_player.active() || voice || g_v.begin_wait || g_rgb_pending || msg_busy() || cluster_draw_busy() || g_cr_state == 1);
     g_auto_phase_seen = g_auto_player.phase;
     pthread_mutex_unlock(g_auto_mtx);
     g_tw_end = mono_ms(); g_tw_in = 0;
@@ -3230,6 +3239,7 @@ static void* cp_poll_thread(void*) {
 }
 /* Connect, on the HMI thread: from the button, or from auto-open through the
  * executor. Returns 1 if a session was started. */
+static void set_note();                    /* the settings this session starts with */
 static int do_connect(void* app, int automatic) {
     if (!app) return 0;
     if (!g_iba_marshal_ok && pthread_self() == g_hmi_tid) iba_capture_pu();
@@ -3261,7 +3271,7 @@ static int do_connect(void* app, int automatic) {
         return 0;
     }
     if (auto_busy_control() && !automatic) clog("Connect: the worker runs (jobs only), the start goes to it");
-    g_usb_again = 0; g_bye = 0; g_dongle_again = 0;
+    g_usb_again = 0; g_bye = 0; g_dongle_again = 0; set_note();
     if (!load_lib(app)) { if (automatic) ao_cancel("auto-open: libcicplay not loaded"); return 0; }
     if (g_logs) mkdir(CPL_LOGDIR, 0755);
     clog_val("connect: native route exports found", rgb_lib());
@@ -4692,6 +4702,19 @@ static void ki_tick(long now) {
         if (g_calls_shown && g_cp_calls) { g_cp_calls(0); g_calls_shown = 0; clog("recent calls: list closed by itself"); }
         ki_again((unsigned long)now);
     }
+    static long rows_ms = 0;
+    if (g_calls_shown && !g_ring_list && (unsigned long)(now - rows_ms) >= 500UL) {   /* the Cluster page, while the list is up */
+        rows_ms = now;
+        if (g_cp_calls && g_cp_calls(-1) == 0) {
+            g_ki_listed = 0; g_ki_list.on = 0; g_calls_shown = 0;
+            clog("recent calls: switched off, list closed"); ki_again((unsigned long)now);
+        } else {
+            struct cpl_queue q;
+            static KiText text[KI_ROWS]; static KiRow row[KI_ROWS]; unsigned fnv = g_ki_rows_fnv;
+            if (g_ki_listed && cicplay_queue(&q)) ki_fill(row, text, &q, g_ki_first, &fnv);
+            if (fnv != g_ki_rows_fnv) ki_again((unsigned long)now);
+        }
+    }
     if (!g_ki_slot || !g_ki_shown || !g_ki_needs || !g_ki_vis) return;
     if ((unsigned long)now - g_ki_ms > (unsigned long)KI_LIST_UP_MS || !ki_source_ok()) { g_ki_shown = 0; return; }
     char title[128];
@@ -5119,6 +5142,12 @@ static void hud_tick(long now) {
     int want = cicplay_guidance(&g) && g.active && g_cp_busy && g_cp_busy(), deg = 0;
     int kind = want ? hud_kind(g.type, g.has_angle, g.angle, g.left_hand, &deg) : HUD_NOTHING;
     if (kind == HUD_NOTHING) want = 0;
+    static long street_ms = 0;
+    if ((unsigned long)(now - street_ms) >= 1000UL) {      /* the Cluster page: used at once */
+        street_ms = now;
+        int on = file_exists(CPL_ARROWS_STREET_ON);
+        if (on != g_hud_street_on) { g_hud_street_on = on; clog_val("cluster arrows: street names switched", on); }
+    }
     const HudAreas* use = &g_hud_own;
     if (g_hud_frames[0].area && g_hud_street_on && g_hud_frames[0].street)
         use = &g_hud_frames[0];                            /* the frame with the street */
@@ -5884,6 +5913,151 @@ static void nav_outside_open() {
     cam_event(g_app, EVENT_OPEN_CP);
     clog("nav_outside: CarPlay page asked for (EVENT_OPEN_CP)");
 }
+/* ---- CarPlay again after a BMW message (2027.1.31, car test 33) ----
+ * A message of BMW's (Check Control, "select a gear"...) takes the screen from page 410; closed, HmiMain shows its AUX page,
+ * not ours. HmiMain's windows are entries of one list in CHmiDesktop (disassembled from 1123S): desktop + 32 the first
+ * node, node { next, prev, entry (inside the node) }, entry { container, type at 4, application at 16, closing at 60 }. Type 1 is an
+ * application's own page, 9 the option menu. While CarPlay is shown the entries are noted; when it loses the screen with
+ * its application still the active one, a new entry is the message, and once it is gone or closing CarPlay's page is opened
+ * as the NAV key does it. Not when the user goes elsewhere (setActiveApp). Read only; HMI thread only; only in the build
+ * whose addresses are known, and only if the object has CHmiDesktop's table. */
+enum { MSG_MAX = 24, MSG_FIND_MS = 3000, MSG_GONE_MS = 300, MSG_LONG_MS = 600000, MSG_AGAIN_MS = 2500 };
+static const unsigned long kMsgDesktop1123S = 0x092e1e8cUL;
+struct MsgEntry { unsigned long entry, container; int type, app, closing; };
+struct MsgList { MsgEntry e[MSG_MAX]; int n; };
+static MsgList g_msg_seen;                       /* the list as last logged */
+static MsgList g_msg_known[2];                   /* while CarPlay is shown: [0] the older one, it is compared with */
+static long g_msg_closing_ms = 0, g_msg_known_ms = 0, g_msg_ms = 0, g_msg_gone_ms = 0, g_msg_app_ms = 0;
+static int g_msg_st = 0;                         /* 0 no, 1 looking for the window, 2 it is up, 3 our page asked for, 4 again */
+static int g_msg_ok = -1;                        /* -1 not looked yet */
+static int msg_busy() { return g_msg_st != 0; }
+static void msg_end(const char* why) { if (g_msg_st) { g_msg_st = 0; clog(why); } }
+static int msg_desktop_ok() {
+    if (g_msg_ok < 0) {
+        g_msg_ok = 0;
+        void* self = dlopen(0, 2);
+        unsigned long vt = self ? (unsigned long)dlsym(self, "_ZTV11CHmiDesktop") : 0;
+        g_msg_ok = vt && g_iba_profile && str_eq(g_iba_profile->name, "B1107-501-1123S (F30 Rev 76617)") &&
+                   *(unsigned long*)kMsgDesktop1123S == vt + 8;
+        clog_val("BMW messages: window list recognised", g_msg_ok);
+    }
+    return g_msg_ok;
+}
+static int msg_read(MsgList* l) {
+    unsigned long node = *(unsigned long*)(kMsgDesktop1123S + 32);
+    l->n = 0;
+    while (node && l->n < MSG_MAX) {
+        if (!cw_ptr_ok(node)) return 0;
+        unsigned long d = node + 8;                        /* in the node itself, no pointer (car test 34) */
+        MsgEntry& e = l->e[l->n++];
+        e.entry = d; e.container = *(unsigned long*)d; e.type = *(int*)(d + 4); e.app = *(int*)(d + 16); e.closing = *(int*)(d + 60);
+        if (!cw_ptr_ok(e.container) || e.type < 0 || e.type > 255) return 0;
+        node = *(unsigned long*)node;
+    }
+    return 1;
+}
+/* A message: a window that was not there while CarPlay was shown and is not of CarPlay's application (whose AUX page takes
+ * our page's place under the message and stays: car test 36, message 11/0, page 3/6 -> 2/6). 0 none, else its type (+1);
+ * -1 it is closing, HmiMain takes it off the list about 0.6 s later. */
+static int msg_window(const MsgList* l) {
+    int closing = 0;
+    for (int i = 0; i < l->n; ++i) {
+        const MsgEntry& e = l->e[i];
+        if (e.type == 1 || e.type == 9 || e.app == g_cp_app_id) continue;
+        int k = 0;
+        const MsgList& w = g_msg_known[0];
+        while (k < w.n && !(w.e[k].entry == e.entry && w.e[k].container == e.container && w.e[k].type == e.type)) ++k;
+        if (k < w.n) continue;
+        if (!e.closing) return e.type + 1;
+        closing = 1;
+    }
+    return closing ? -1 : 0;
+}
+static void msg_log(const char* what, const MsgList* l) {   /* numbers only */
+    static int told = 0;
+    if (!g_logs || told >= 60) return;
+    ++told;
+    char b[240]; unsigned n = put_str(b, 0, what);
+    for (int i = 0; i < l->n && n < 200; ++i) {
+        n = put_str(b, n, " "); n = put_int(b, n, l->e[i].type); n = put_str(b, n, "/"); n = put_int(b, n, l->e[i].app);
+        if (l->e[i].closing) n = put_str(b, n, "c");
+    }
+    b[n] = 0; clog(b);
+}
+static int msg_same(const MsgList* a, const MsgList* b) {
+    if (a->n != b->n) return 0;
+    for (int i = 0; i < a->n; ++i)
+        if (a->e[i].container != b->e[i].container || a->e[i].type != b->e[i].type || a->e[i].closing != b->e[i].closing) return 0;
+    return 1;
+}
+/* CarPlay lost the screen, before the display is told to go. HMI thread. */
+static void msg_left() {
+    long now = mono_ms();
+    if (!g_live_user || !g_cp_polling || g_cp_app_id < 0 || !g_msg_known_ms || !msg_desktop_ok()) return;
+    if (g_msg_app_ms && (unsigned long)(now - g_msg_app_ms) < 1000UL) return;   /* a key of BMW's: the user went elsewhere */
+    g_msg_st = 1; g_msg_ms = now; g_msg_gone_ms = 0;
+    g_msg_seen = g_msg_known[0]; msg_log("BMW messages: windows before (type/application)", &g_msg_known[0]);
+    if (!auto_busy_control()) auto_request(0);
+}
+/* HmiMain opens an application (nav_mm_set_hook): the user went there. */
+static void msg_elsewhere(int app, unsigned long ra) {
+    if (app == g_cp_app_id && !(g_nm.sw_lo && ra >= g_nm.sw_lo && ra < g_nm.sw_hi)) return;   /* our own page being opened */
+    g_msg_app_ms = mono_ms() | 1;
+    msg_end("BMW messages: another page was picked, CarPlay stays away");
+}
+static void msg_tick(long now) {
+    static long looked = 0;
+    MsgList l;
+    if (g_live_user && (g_live_disp || g_msg_st)) {
+        if (g_msg_st) msg_end("BMW messages: CarPlay has the screen again");
+        if (!g_live_disp || g_hide_pend_ms || !g_msg_page || g_cam || cam_view() || (unsigned long)(now - g_msg_known_ms) < 1000UL) return;
+        if (!msg_desktop_ok()) return;
+        if (!msg_read(&l)) {
+            static int told = 0;
+            if (!told) { told = 1; clog_val("BMW messages: window list not as expected, entry", l.n); if (l.n) clog_val("  its type", l.e[l.n - 1].type); }
+            return;
+        }
+        g_msg_known[0] = g_msg_known_ms ? g_msg_known[1] : l;
+        g_msg_known[1] = l; g_msg_known_ms = now | 1;
+        return;
+    }
+    if (!g_msg_st) return;
+    if (!g_cp_polling || !g_cp_busy || !g_cp_busy()) { msg_end("BMW messages: the session is over"); return; }
+    if (g_cam || cam_view()) return;                       /* a camera view: its own guard, afterwards on from here */
+    void* mgr = tui_appmgr(0);
+    int app = mgr ? (int)((unsigned long*)mgr)[15] : -1;
+    if (app >= 11 && app <= 13) return;
+    if (app != g_cp_app_id) { msg_end("BMW messages: another application is in front, CarPlay stays away"); return; }
+    if (g_msg_st >= 3) {
+        if ((unsigned long)(now - g_msg_ms) < (unsigned long)MSG_AGAIN_MS) return;
+        if (g_msg_st == 4) { msg_end("BMW messages: CarPlay's page did not come, given up"); return; }
+        g_msg_st = 4; g_msg_ms = now; clog("BMW messages: CarPlay's page asked for again"); nav_outside_open();
+        return;
+    }
+    if (looked && (unsigned long)(now - looked) < 100UL) return;
+    looked = now | 1;
+    if (!msg_read(&l)) { msg_end("BMW messages: window list not readable"); return; }
+    int up = msg_window(&l);
+    if (!msg_same(&l, &g_msg_seen)) { g_msg_seen = l; msg_log("BMW messages: windows now (type/application, c closing)", &l); }
+    if (g_msg_st == 1) {
+        if (up) { g_msg_st = 2; g_msg_closing_ms = 0; clog_val("BMW messages: a window took the screen, type", up - 1); }
+        else if ((unsigned long)(now - g_msg_ms) > (unsigned long)MSG_FIND_MS) { msg_end("BMW messages: not a message, CarPlay stays away"); }
+        return;
+    }
+    if (up >= 0) g_msg_closing_ms = 0;
+    else if (!g_msg_closing_ms) g_msg_closing_ms = now | 1;
+    if (up > 0 || (up < 0 && (unsigned long)(now - g_msg_closing_ms) < 2000UL)) {
+        g_msg_gone_ms = 0;
+        if ((unsigned long)(now - g_msg_ms) > (unsigned long)MSG_LONG_MS) msg_end("BMW messages: up for 10 min, no longer watched");
+        return;
+    }
+    if (!g_msg_gone_ms) { g_msg_gone_ms = now | 1; clog("BMW messages: the window is gone"); }
+    /* The picture's own hide (the poll thread, up to a few seconds) comes first: until then our page's return is not seen. */
+    if ((unsigned long)(now - g_msg_gone_ms) < (unsigned long)MSG_GONE_MS || g_live_disp) return;
+    g_msg_st = 3; g_msg_ms = now;
+    if (g_msg_page) { g_focus_left = 0; g_live_user = 1; clog("BMW messages: CarPlay's page is up -> resume CarPlay display"); }
+    else { clog("BMW messages: closed -> CarPlay's page"); nav_outside_open(); }
+}
 static int tui_key_hook(void* self, unsigned key, int pressed, int is_long, int* steps) {
     unsigned k = key & 0xffffu;
     int btn = cpl_button_from_tui_key(k);
@@ -6121,6 +6295,7 @@ static int nav_mm_set_hook(void* self, int app) {
         n = put_str(b, n, i < g_nm.nsites ? " from the NAV key, return " : " from "); n = put_hex(b, n, ra);
         b[n] = 0; clog(b);
     }
+    msg_elsewhere(app, ra);
     if (i < g_nm.nsites && nav_mm_take(self, app)) return 1;
     /* car test 26: BMW's MEDIA key from its radio screen (keys there never reach the TUI key hook) opens CarPlay's
      * application, whose page is our menu: CarPlay's music screen is asked for after it (bg_tick) */
@@ -6718,6 +6893,54 @@ static void ao_trigger() {
     g_ao_running = 1; g_ao_trigger_ms = mono_ms();
     if (!hmi_post(JOB_CONNECT_AUTO)) ao_cancel("auto-open: HMI executor refused");
 }
+/* What the phone is only told at the connect: frames per second, the wheel's side, the mirroring receiver, and whether
+ * there is a dark look. Changed on the Settings page: once the choice has stood 4 s and no call is on, the session ends
+ * and connects again by itself. */
+struct SetAtConnect { int fps, right, mirror; };
+static SetAtConnect g_set_was;
+static volatile int g_set_again = 0;
+static volatile long g_set_again_ms = 0;
+static int set_int(const char* path, int def) {
+    char t[16]; int f = open(path, 0), n = f < 0 ? 0 : read(f, t, sizeof t), v = 0, k = 0;
+    if (f >= 0) close(f);
+    while (k < n && t[k] >= '0' && t[k] <= '9' && v < 100000) v = v * 10 + (t[k++] - '0');
+    return k ? v : def;
+}
+static SetAtConnect set_read() {
+    SetAtConnect s;
+    s.fps = set_int(CPL_FPS_TXT, CPL_FPS); s.right = set_int(CPL_DRIVE_TXT, 0) == 1; s.mirror = file_exists(CPL_MIRROR_ON);
+    return s;
+}
+static void set_tick() {
+    static SetAtConnect seen; static int seen_dark = 0; static long since = 0;
+    if (!g_cp_polling) {
+        since = 0;
+        if (!g_set_again || g_ao_running) return;
+        unsigned long gone = (unsigned long)(mono_ms() - g_ao_last_end);
+        if ((unsigned long)(mono_ms() - g_set_again_ms) > 60000UL) { g_set_again = 0; clog("settings: not reconnected, press Connect"); }
+        else if (gone >= (unsigned long)CPL_AUTO_COOLDOWN_MS) {
+            ao_trigger();
+            if (g_ao_running) { g_set_again = 0; clog("settings: connecting again"); }
+        }
+        return;
+    }
+    if (g_set_again || g_bye || !g_session_shown || !g_cp_busy || !g_cp_busy() || !g_cp_input) return;
+    SetAtConnect s = set_read();
+    static int dark_tried = 0;                             /* once per choice, whatever that session makes of it */
+    if (g_dark_mode == DARK_NEVER || g_dark_told) dark_tried = 0;
+    int dark = !g_dark_told && g_dark_mode != DARK_NEVER && !dark_tried;
+    int need = s.fps != g_set_was.fps || s.right != g_set_was.right || dark ||
+               (s.mirror != g_set_was.mirror && cicplay_is_wireless());
+    if (!need) { since = 0; return; }
+    if (!since || s.fps != seen.fps || s.right != seen.right || s.mirror != seen.mirror || dark != seen_dark) {
+        seen = s; seen_dark = dark; since = mono_ms() | 1; return;
+    }
+    if ((unsigned long)(mono_ms() - since) < 4000UL || tel_call_state() != CPL_CALL_IDLE) return;
+    if (dark) dark_tried = 1;
+    since = 0; g_set_again_ms = mono_ms(); g_set_again = 1;
+    clog("settings: changed what the phone is told at the connect -> CarPlay reconnects");
+    g_cp_input(CICPLAY_IN_BYEBYE, 0, 0);
+}
 static int ao_eval() {
     if (!iba_profile_select() || !g_iba_marshal_ok) return AO_NOHMI;
     if (g_ao_crash) return AO_CRASH;
@@ -6725,6 +6948,8 @@ static int ao_eval() {
     if (g_ao_fails >= CPL_AUTO_MAX_FAILS) return AO_PAUSED;
     return AO_ON;
 }
+
+static void set_note() { g_set_was = set_read(); g_set_again = 0; }
 
 static void hmi_ao_loop(volatile int* quit_flag) {
     if (!quit_flag || *quit_flag || !g_app) return;
@@ -6762,7 +6987,11 @@ static void hmi_ao_loop(volatile int* quit_flag) {
         if (st != g_ao_state) { g_ao_state = st; status_line(g_app); }
         /* Connect posted but never run (executor stopped answering): give up on it. */
         if (g_ao_running && !g_cp_polling && (unsigned long)(mono_ms() - g_ao_trigger_ms) > 20000UL)
+        {
+            static int again = 0;
             ao_cancel("auto-open: Connect did not run on the HMI thread");
+            if (again < 3 && g_cp_present && g_cp_present()) { ++again; pending = 1; clog_val("auto-open: tried again (HmiMain was busy)", again); }   /* car test 36: 21 s at the start */
+        }
         if (watching && (unsigned long)(mono_ms() - armed) >= (unsigned long)CPL_AUTO_SETTLE_MS) {
             int n = g_cp_arrivals();
             if (n != last) { last = n; pending = 1; clog("auto-open: iPhone attached"); }
@@ -6795,6 +7024,7 @@ static void hmi_ao_loop(volatile int* quit_flag) {
             }
         }
         if (dwatch && !g_dongle_again && !g_cp_polling && !g_ao_running) { g_cp_watch_stop(); dwatch = 0; }
+        set_tick();
         /* After a USB hang. Tried each second while the old picture is still closing, then given up. */
         if (g_usb_again && !g_cp_polling && !g_ao_running) {
             unsigned long since = (unsigned long)(mono_ms() - g_usb_again_ms);
@@ -6814,7 +7044,7 @@ static void hmi_on_connect(void* app) {
     do_connect(app, 0);
 }
 static void hmi_on_disconnect(void* app) {
-    g_bye = 1; g_usb_again = 0; g_dongle_again = 0;
+    g_bye = 1; g_usb_again = 0; g_dongle_again = 0; g_set_again = 0;
     if (g_cp_busy && g_cp_busy() && g_cp_input) { g_cp_input(CICPLAY_IN_BYEBYE, 0, 0); clog("Disconnect pressed"); }
     else if (!g_cp_polling) close_retry(app);
 }

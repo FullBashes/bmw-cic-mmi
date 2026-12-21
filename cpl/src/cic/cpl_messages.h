@@ -51,8 +51,8 @@
 #define CPL_MSG_S_OFF "off"
 #define CPL_MSG_S_LEFT "left"
 #define CPL_MSG_S_RIGHT "right"
-#define CPL_MSG_S_NOTE "Press to change. FPS, audio, mirroring, wheel: from the next Connect"
-#define CPL_MSG_C_NOTE "Arrows: at once. The others: from the next Connect"
+#define CPL_MSG_S_NOTE "FPS, mirroring, wheel: reconnects by itself"
+#define CPL_MSG_C_NOTE "Changes work at once"
 #define CPL_MSG_S_NOT_SAVED "Not saved"
 #define CPL_MSG_LOGS_OFF "Logs OFF"
 #define CPL_MSG_LOGS_ON "Logs ON"
@@ -90,7 +90,7 @@
 #define CPL_MSG_DARK_IS_DAY "day"
 #define CPL_MSG_DARK_IS_NIGHT "night"
 #define CPL_MSG_DARK_UNKNOWN "not known"
-#define CPL_MSG_DARK_NEXT "From the next Connect"
+#define CPL_MSG_DARK_NEXT "CarPlay reconnects by itself"
 
 /* ---- "Phones" pages ---- */
 #define CPL_MSG_PHONE_NONAME "iPhone " /* + the last four digits of its Bluetooth address */
