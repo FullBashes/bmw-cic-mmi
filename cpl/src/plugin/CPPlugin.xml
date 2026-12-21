@@ -42,6 +42,7 @@
       <raAction id="559" />
       <raAction id="560" />
       <raAction id="505" />
+      <raAction id="534" />
       <raAction id="510" />
       <raAction id="391" />
       <raAction id="392" />
@@ -126,6 +127,7 @@
       <raDataModel id="530" />
       <raDataModel id="531" />
       <raDataModel id="532" />
+      <raDataModel id="533" />
       <raDataRequestModel id="430" modelType="vehicle.location" />
       <raDataRequestModel id="432" modelType="vehicle.mileage_in_km" />
       <raDataRequestModel id="433" modelType="vehicle.tankrange" />
@@ -152,6 +154,7 @@
           <button id="66" action="473" text="Screen mirroring" model="493" />
           <button id="67" action="474" text="Steering wheel" model="494" />
           <button id="58" action="505" text="Volume boost" model="531" />
+          <button id="59" action="534" text="BMW Bluetooth" model="533" />
           <button id="68" action="304" text="Logging" model="495" />
           <label id="69" text="" model="496" />
         </components>

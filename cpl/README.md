@@ -163,6 +163,11 @@ When a message of the CIC's (Check Control, "Select gear") takes the screen from
 message is gone. This reads HmiMain's window list, whose place is known only in `B1107-501-1123S`; other builds behave as
 before.
 
+**BMW Bluetooth: off in CarPlay** takes the iPhone off BMW's own Bluetooth when CarPlay starts, so that calls and Siri stay in
+CarPlay. The iPhone asks for this itself at each start; the plugin passes it on to HmiMain the way its phone menu does. The
+pairing stays, other phones stay connected, and nothing happens during a call. `B1107-501-1123S` only. "stays on"
+(`/mnt/hbdebug/cpl/bmw-bt.keep`) leaves it connected.
+
 ## Turn arrows in the instrument cluster
 
 With the switch `CPLSET/arrows.on` (an empty file) the instrument cluster shows the next turn of the phone's route: an

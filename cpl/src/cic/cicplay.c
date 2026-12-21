@@ -1182,6 +1182,7 @@ static void on_iap_tunnel(void *user, struct cp_stream *stream)
     stream->close(stream);
 }
 
+static void drop_bt_clear(void);
 static void on_session_state(void *user, enum airplay_state state)
 {
     static const char *const names[] = {CPL_MSG_STATE_WAITING, CPL_MSG_STATE_CONNECTED,
@@ -1189,6 +1190,8 @@ static void on_session_state(void *user, enum airplay_state state)
                                         CPL_MSG_STATE_RUNNING, CPL_MSG_STATE_DISCONNECTED};
     (void)user;
     g_state = state;
+    if (state == AIRPLAY_STATE_LISTENING || state == AIRPLAY_STATE_DISCONNECTED)
+        drop_bt_clear();
     if (state != AIRPLAY_STATE_LISTENING) {
         g_start_sent_ms = 0;   /* the phone came: no connect timeout while it stays */
         g_phone_came = 1;
@@ -1217,6 +1220,41 @@ static void on_phone_call(void *user, bool active)
     }
 }
 
+static int mac_bytes(const char *s, uint8_t out[6]);
+/* The phone asked to be taken off the car's Bluetooth: g_drop_n counts the sessions in which it did, g_drop_on: in this one.
+ * BMW's own Bluetooth is CPPlugin's (plugin/bmw_bt.h). Under g_lock. */
+static uint8_t g_drop_bt[6];
+static int g_drop_n, g_drop_on;
+static void drop_bt_clear(void)
+{
+    pthread_mutex_lock(&g_lock);
+    g_drop_on = 0;
+    pthread_mutex_unlock(&g_lock);
+}
+int cicplay_drop_bt(unsigned char *mac)
+{
+    int n;
+    pthread_mutex_lock(&g_lock);
+    n = g_drop_on ? g_drop_n : 0;
+    if (n)
+        memcpy(mac, g_drop_bt, 6);
+    pthread_mutex_unlock(&g_lock);
+    return n;
+}
+static void drop_bt_note(const char *params)
+{
+    const char *id = params ? strstr(params, "deviceID=\"") : NULL;
+    uint8_t mac[6];
+    if (!id || mac_bytes(id + 10, mac) != 0)
+        return;
+    pthread_mutex_lock(&g_lock);
+    memcpy(g_drop_bt, mac, 6);
+    if (!g_drop_on)
+        g_drop_n++;
+    g_drop_on = 1;
+    pthread_mutex_unlock(&g_lock);
+}
+
 static void on_command(void *user, const char *type, const char *params)
 {
     (void)user;
@@ -1228,6 +1266,7 @@ static void on_command(void *user, const char *type, const char *params)
         LOGI(TAG, "phone requested car UI (OEM exit icon)");
     } else if (type && strcmp(type, "disableBluetooth") == 0) {
         LOGI(TAG, "phone sent disableBluetooth: dropping BT bootstrap link");
+        drop_bt_note(params);
         g_bt_drop_req = 1;
         wake_worker();
     }
@@ -2762,6 +2801,7 @@ static void *worker(void *arg)
     voice_start();
     pthread_mutex_lock(&g_lock);
     g_request_ui = 0;
+    g_drop_on = 0;
     pthread_mutex_unlock(&g_lock);
     g_call_mode = 0;
     g_telephony_open = 0;

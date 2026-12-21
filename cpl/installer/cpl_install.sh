@@ -25,7 +25,7 @@ CPL_SWITCHES="dra300.push dra300_ms.txt dra300_packs.txt dbglvl.txt delack.on ac
 # What the Settings and Cluster pages change is the owner's: a stick sets it only in a car that has none of it yet (no
 # maxfps.txt: every stick brings one and the page never removes it, so it goes in last). A stick with
 # CPLSET/settings-from-stick.on sets it all anew. (Car test 33: each start with the stick in undid the choices.)
-CPL_OWNER="logs.on drive.txt autostart.off mirror.on dra300_ms.txt arrows-street.on lanes.on calls-list.on calls-mark.txt media_gain_db.txt bmw-nav.on song-list.on maxfps.txt"
+CPL_OWNER="logs.on drive.txt autostart.off mirror.on dra300_ms.txt arrows-street.on lanes.on calls-list.on calls-mark.txt media_gain_db.txt bmw-nav.on song-list.on bmw-bt.keep maxfps.txt"
 # One-shot switches: installed from the stick, then renamed <name>.used on it so re-inserting the stick to collect
 # logs neither re-arms it nor removes an unused switch; a stick with neither removes the CIC's copy. aecrec.on records
 # the next call (both voices). clusterdraw.on draws one test arrow in the instrument cluster (CLUSTER_NOTES.md).

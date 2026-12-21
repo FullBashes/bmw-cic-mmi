@@ -134,6 +134,7 @@ int cicplay_direction2(char* road, int size, int* turn, int* exit_no, unsigned* 
 int cicplay_lanes(struct cpl_lane* out, int max);
 int cicplay_calls(int on);
 int cicplay_is_wireless(void);
+int cicplay_drop_bt(unsigned char*);
 int cicplay_ringing(void);
 int cicplay_ring_name(char*, int);
 int cicplay_call_state(void);
@@ -305,6 +306,7 @@ static volatile int g_song_list = 0;
 enum { LOOK_MS = 6000, LOOK_LAST = 12 };
 static int g_look_test = 0, g_look_n = 0; static unsigned long g_look_ms = 0;
 static fn_int g_cp_take_request_ui = 0;  /* optional: phone -> car requestUI (OEM exit icon) */
+static int (*g_cp_drop_bt)(unsigned char*) = 0;   /* optional: the phone asked to be taken off Bluetooth (bmw_bt.h) */
 static fn_int g_cp_call_state = 0;       /* optional: CPL_CALL_* for steering-wheel telephone button */
 #ifdef CPL_HMI_HOST_TEST
 static unsigned long g_lib_mtx[16];
@@ -389,6 +391,7 @@ static int load_lib(void* app) {
                 g_cp_ringing = (fn_int)dlsym(h, "cicplay_ringing");
                 g_cp_ring_name = (fn_title)dlsym(h, "cicplay_ring_name");
                 g_cp_call_state = (fn_int)dlsym(h, "cicplay_call_state");
+                g_cp_drop_bt = (int (*)(unsigned char*))dlsym(h, "cicplay_drop_bt");
                 if (!g_cp_call_state)
                     clog("[cpl.lib.no_call_state] libcicplay has no cicplay_call_state -> steering-wheel tel opens Phone only");
                 clog_val("L1: menu hold only after HmiMain's lists (cicplay_l1_hmi_shows; 0: every 500 ms)",
@@ -450,6 +453,7 @@ static void hmi_bind_cicplay() {
     g_cp_ringing = &cicplay_ringing;
     g_cp_ring_name = &cicplay_ring_name;
     g_cp_call_state = &cicplay_call_state;
+    g_cp_drop_bt = &cicplay_drop_bt;
     clog("voice: libcicplay voice exports found");
     clog_val("L1: menu hold only after HmiMain's lists (cicplay_l1_hmi_shows; 0: every 500 ms)", 1);
     clog("L1: libcicplay native route exports found");
@@ -631,6 +635,7 @@ static void dark_tick(long);
 static void ki_tick(long);
 static void hud_tick(long);
 static void msg_tick(long);
+static void bb_tick(long);
 static int msg_busy();
 static int hud_needs_tick();
 static void* volatile g_nav_obj = 0;               /* HmiMain's CPxyNavigation, from gps_hook */
@@ -2929,6 +2934,8 @@ static void auto_tick(void* app) {
     dir_tick(mono_ms());
     TW("msg_tick");
     msg_tick(mono_ms());
+    TW("bb_tick");
+    bb_tick(mono_ms());
     int voice = !abort && (voice_needs_tick() || prompt_needs_tick() || hud_needs_tick());
     pthread_mutex_lock(g_auto_mtx);
     g_auto_need_tick = !g_auto_abort && (g_auto_player.active() || voice || g_v.begin_wait || g_rgb_pending || msg_busy() || cluster_draw_busy() || g_cr_state == 1);
@@ -6058,6 +6065,7 @@ static void msg_tick(long now) {
     if (g_msg_page) { g_focus_left = 0; g_live_user = 1; clog("BMW messages: CarPlay's page is up -> resume CarPlay display"); }
     else { clog("BMW messages: closed -> CarPlay's page"); nav_outside_open(); }
 }
+#include "bmw_bt.h"
 static int tui_key_hook(void* self, unsigned key, int pressed, int is_long, int* steps) {
     unsigned k = key & 0xffffu;
     int btn = cpl_button_from_tui_key(k);

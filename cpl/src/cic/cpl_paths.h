@@ -11,7 +11,7 @@
  * CPPlugin), sent to the phone as the accessory's firmware version, written to
  * the stick's VERSION by cpl/tools/build.py (the installer's first line). Set
  * it for every stick. */
-#define CPL_VERSION "2027.1.33"
+#define CPL_VERSION "2027.1.34"
 #define CPL_DIR                                                                \
   "/mnt/hbdebug/cpl" /* HDD: binaries + MFi identity (installer) */
 #define CPL_LOGS_ON CPL_DIR "/logs.on" /* exists = logging enabled */
@@ -288,6 +288,8 @@
 #define CPL_LANES_ON CPL_DIR "/lanes.on"
 /* exists = the phone's recent calls in the steering-wheel list: the phone button, then the wheel; a push calls. */
 #define CPL_CALLS_LIST_ON CPL_DIR "/calls-list.on"
+/* exists = the phone stays on BMW's own Bluetooth in CarPlay; else it is disconnected there (plugin/bmw_bt.h). */
+#define CPL_BMW_BT_KEEP CPL_DIR "/bmw-bt.keep"
 /* The wheel shows the songs as a list (else BMW's three rows); read at each Connect. */
 #define CPL_SONG_LIST_ON CPL_DIR "/song-list.on"
 /* Volume boost of CarPlay's music: 3, 6 or 9 (dB); missing or anything else = off. Read every 2 s in a session. */

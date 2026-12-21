@@ -123,7 +123,7 @@ enum {
     /* choice pages (a list, the current one marked, as BMW's): 80 Max FPS, 90 audio buffer, 100 missed calls, 110 volume
      * boost; choices 541..560 (models 511..530) in that order, the boost's row 505 (model 531), events 414..417 */
     ACTION_CHOICE_FIRST = 541,   /* not 481: 494..500 are model ids too, and one id cannot be both (car test 21) */ MODEL_CHOICE_FIRST = 511, ACTION_BOOST_PAGE = 505, MODEL_S_BOOST = 531, EVENT_CHOICE_FIRST = 414,
-    PAGE_CHOICE_FIRST = 80, ACTION_SET_BMWNAV = 510, MODEL_S_BMWNAV = 532,
+    PAGE_CHOICE_FIRST = 80, ACTION_SET_BMWNAV = 510, MODEL_S_BMWNAV = 532, MODEL_S_BMWBT = 533, ACTION_SET_BMWBT = 534,
     MODEL_C_NOTE = 500, ACTION_SET_SONGS = 479, ACTION_SET_MARK = 480, MODEL_S_SONGS = 501, MODEL_S_MARK = 502,
     PAGE_SET = 60, PAGE_SET_FIRST = 61, PAGE_CLU = 70, PAGE_CLU_FIRST = 71, EVENT_SET = 412, EVENT_CLU = 413,
     MODEL_STATUS = 382,
@@ -579,6 +579,7 @@ static void sh_settings_show(void* app) {
     int boost = sh_read_int(CPL_MEDIA_GAIN_TXT, 0);
     if (boost == 3 || boost == 6 || boost == 9) sh_line(app, MODEL_S_BOOST, CPL_MSG_S_BOOST "+", 0, boost, " dB");
     else sh_line(app, MODEL_S_BOOST, CPL_MSG_S_BOOST, CPL_MSG_S_BOOST_OFF, 0, 0);
+    sh_line(app, MODEL_S_BMWBT, CPL_MSG_S_BMWBT, sh_file_exists(CPL_BMW_BT_KEEP) ? CPL_MSG_S_BMWBT_KEEP : CPL_MSG_S_BMWBT_OFF, 0, 0);
     sh_ui(app, MODEL_S_NOTE, sh_set_failed ? CPL_MSG_S_NOT_SAVED : CPL_MSG_S_NOTE);
 }
 static void sh_cluster_show(void* app) {
@@ -661,6 +662,10 @@ static bool onBoostPage(void* obj, const bmw::Parcel&) { return ch_open(obj, CH_
 static bool onSetMirror(void* obj, const bmw::Parcel&) {
     int v = !sh_file_exists(CPL_MIRROR_ON);
     sh_set_log("mirroring", v, sh_flag_set(CPL_MIRROR_ON, v)); sh_settings_show(obj); return true;
+}
+static bool onSetBmwBt(void* obj, const bmw::Parcel&) {
+    int v = !sh_file_exists(CPL_BMW_BT_KEEP);
+    sh_set_log("phone stays on BMW's Bluetooth", v, sh_flag_set(CPL_BMW_BT_KEEP, v)); sh_settings_show(obj); return true;
 }
 static bool onSetDrive(void* obj, const bmw::Parcel&) {
     int v = sh_read_int(CPL_DRIVE_TXT, 0) == 1 ? 0 : 1;
@@ -956,6 +961,7 @@ extern "C" void* cpl_create(bmw::IDispatcher& dispatcher, const char* name,
     sh_add(app, ACTION_SET_MARK, &onSetMark);
     sh_add(app, ACTION_BOOST_PAGE, &onBoostPage);
     sh_add(app, ACTION_SET_BMWNAV, &onSetBmwNav);
+    sh_add(app, ACTION_SET_BMWBT, &onSetBmwBt);
     sh_add(app, ACTION_CHOICE_FIRST + 0, &onChoice<0>);   sh_add(app, ACTION_CHOICE_FIRST + 1, &onChoice<1>);
     sh_add(app, ACTION_CHOICE_FIRST + 2, &onChoice<2>);   sh_add(app, ACTION_CHOICE_FIRST + 3, &onChoice<3>);
     sh_add(app, ACTION_CHOICE_FIRST + 4, &onChoice<4>);   sh_add(app, ACTION_CHOICE_FIRST + 5, &onChoice<5>);
